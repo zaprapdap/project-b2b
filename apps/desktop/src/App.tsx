@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import React, { useCallback, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  DeviceInventoryDto,
+  DiagnosticDto,
+  DjCompatDto,
+  EngineSnapshotDto,
+  NavTab,
+} from "./types/engine";
+import { AudioWizard } from "./components/AudioWizard";
+import { MasterMixerPanel } from "./components/MasterMixerPanel";
+import { SyncPanel } from "./components/SyncPanel";
+
+const INITIAL_METER = {
+  rms_left_db: -96,
+  rms_right_db: -96,
+  peak_left_db: -96,
+  peak_right_db: -96,
+  clip_left: false,
+  clip_right: false,
+  clip_count: 0,
+  silent: true,
+};
+
+const INITIAL_SNAPSHOT: EngineSnapshotDto = {
+  session_active: false,
+  room_code: null,
+  invite_url: null,
+  is_host: true,
+  dj1_name: "Local Booth",
+  dj2_name: null,
+  transport_state: "New",
+  connection_type: "disconnected",
+  rtt_ms: null,
+  estimated_one_way_network_delay_ms: null,
+  estimated_total_audio_latency_ms: null,
+  jitter_ms: 0,
+  packet_loss_pct: 0,
+  bitrate_kbps: 160,
+  warning_poor_network: false,
+  quality_profile: "performance",
+  dj1_gain_db: 0,
+  dj1_muted: false,
+  dj1_solo: false,
+  dj1_meter: INITIAL_METER,
+  dj2_gain_db: 0,
+  dj2_muted: false,
+  dj2_solo: false,
+  dj2_meter: INITIAL_METER,
+  master_gain_db: 0,
+  master_muted: false,
+  limiter_enabled: false,
+  limiter_gr_db: 0,
+  master_meter: INITIAL_METER,
+  remote_monitor_gain_db: 0,
+  recording_active: false,
+  recording_format: "wav_float32",
+  recording_frames: 0,
+  b2b_master_installed: false,
+  livestream_device_ready: false,
+  livestream_audio_active: false,
+  obs_detected: false,
+  livestream_label: "Device Unavailable",
+  sync_role: "off",
+  sync_tempo_following: false,
+  sync_bpm: 0,
+  sync_beat_phase: 0,
+  sync_bar_position: null,
+  sync_clock_quality: 0,
+  sync_confidence: 0,
+  sync_provenance: "unavailable",
+};
+
+export const App: React.FC = () => {
+  const [tab, setTab] = useState<NavTab>("session");
+  const [snapshot, setSnapshot] = useState<EngineSnapshotDto>(INITIAL_SNAPSHOT);
+  const [devices, setDevices] = useState<DeviceInventoryDto>({ inputs: [], outputs: [] });
+  const [diagnostics, setDiagnostics] = useState<DiagnosticDto[]>([]);
+  const [compatibility, setCompatibility] = useState<DjCompatDto[]>([]);
+  const [selectedInput, setSelectedInput] = useState("default");
+  const [selectedOutput, setSelectedOutput] = useState("default");
+
+  const [djName, setDjName] = useState("DJ Booth 1");
+  const [joinCode, setJoinCode] = useState("");
+  const [signalingUrl, setSignalingUrl] = useState("ws://127.0.0.1:8787/ws");
+  const [recordingDir, setRecordingDir] = useState("");
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+
+  const runCmd = useCallback(async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T | null> => {
+    try {
+      setErrorMsg(null);
+      return await invoke<T>(cmd, args);
+    } catch (err) {
+      setErrorMsg(String(err));
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    void (async () => {
+      const inv = await runCmd<DeviceInventoryDto>("list_audio_devices");
+      if (inv) setDevices(inv);
+      const diag = await runCmd<DiagnosticDto[]>("run_audio_diagnostics");
+      if (diag) setDiagnostics(diag);
+      const compat = await runCmd<DjCompatDto[]>("get_dj_compatibility");
+      if (compat) setCompatibility(compat);
+    })();
+
+    const timer = window.setInterval(() => {
+      invoke<EngineSnapshotDto>("get_engine_snapshot")
+        .then(setSnapshot)
+        .catch(() => {
+          /* Backend snapshot retry on next tick */
+        });
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [runCmd]);
+
+  const handleCreateSession = async () => {
+    const res = await runCmd<EngineSnapshotDto>("create_b2b_session", { djName });
+    if (res) setSnapshot(res);
+  };
+
+  const handleJoinSession = async () => {
+    const res = await runCmd<EngineSnapshotDto>("join_b2b_session", {
+      roomOrInvite: joinCode,
+      djName,
+    });
+    if (res) setSnapshot(res);
+  };
+
+  const handleDisconnect = async () => {
+    const res = await runCmd<EngineSnapshotDto>("disconnect_session");
+    if (res) setSnapshot(res);
+  };
+
+  const handleCopyInvite = async () => {
+    if (!snapshot.invite_url) return;
+    await navigator.clipboard.writeText(snapshot.invite_url);
+    setNoticeMsg(`Copied invitation link: ${snapshot.invite_url}`);
+  };
+
+  const handleExportDiagnostics = async () => {
+    const json = await runCmd<string>("export_diagnostics_json");
+    if (json) {
+      await navigator.clipboard.writeText(json);
+      setNoticeMsg("Copied privacy-safe local diagnostics JSON to clipboard.");
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      {/* Persistent Top Bar */}
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-dot" />
+          <span>B2B CONNECT</span>
+        </div>
+
+        <div className="topbar-indicators">
+          {snapshot.recording_active && (
+            <span className="pill rec">● REC 3-TRACK</span>
+          )}
+          <span className={`pill ${snapshot.livestream_audio_active ? "ok" : ""}`}>
+            B2B Master: {snapshot.livestream_audio_active ? "LIVE" : "IDLE"}
+          </span>
+          <span className={`pill ${snapshot.transport_state === "Connected" ? "ok" : ""}`}>
+            {snapshot.transport_state}
+            {snapshot.rtt_ms !== null ? ` • RTT ${snapshot.rtt_ms.toFixed(0)} ms` : ""}
+          </span>
+          {snapshot.sync_bpm > 0 && (
+            <span className="pill mono">{snapshot.sync_bpm.toFixed(1)} BPM</span>
+          )}
+        </div>
+      </header>
+
+      {/* Five Primary Navigation Areas (Section 12) */}
+      <nav className="sidebar" aria-label="Main sections">
+        {(
+          [
+            ["session", "1. Session"],
+            ["audio", "2. Audio & Wizard"],
+            ["mixer", "3. Master Mixer"],
+            ["sync", "4. Synchronization"],
+            ["settings", "5. Settings"],
+          ] as [NavTab, string][]
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            className={`nav-btn ${tab === id ? "active" : ""}`}
+            onClick={() => setTab(id)}
+          >
+            <span>{label}</span>
+          </button>
+        ))}
+      </nav>
+
+      {/* Active Workspace View */}
+      <main className="main-pane">
+        {errorMsg && <div className="error-banner">{errorMsg}</div>}
+        {noticeMsg && <div className="pill ok">{noticeMsg}</div>}
+        {snapshot.warning_poor_network && (
+          <div className="warn-banner">
+            Network degradation detected (loss {snapshot.packet_loss_pct.toFixed(1)}%, RTT{" "}
+            {snapshot.rtt_ms?.toFixed(0) ?? "?"} ms). Adaptive bitrate &amp; jitter buffering are
+            protecting audio continuity. Use wired Ethernet if possible.
+          </div>
+        )}
+
+        {tab === "session" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            <div className="grid-2">
+              <div className="card">
+                <h2>Remote B2B Session</h2>
+                {!snapshot.session_active ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div>
+                      <label className="field-label" htmlFor="dj-name-input">
+                        Your DJ Name (ephemeral, no account required)
+                      </label>
+                      <input
+                        id="dj-name-input"
+                        className="input"
+                        value={djName}
+                        onChange={(e) => setDjName(e.target.value)}
+                      />
+                    </div>
+                    <button type="button" className="btn primary" onClick={handleCreateSession}>
+                      Create Session (Master Host)
+                    </button>
+
+                    <hr style={{ borderColor: "var(--border)", borderStyle: "solid", borderWidth: "1px 0 0" }} />
+
+                    <div>
+                      <label className="field-label" htmlFor="room-code-input">
+                        Join with Room Code or Invite Link
+                      </label>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <input
+                          id="room-code-input"
+                          className="input mono"
+                          placeholder="XXXX-XXXX or b2bconnect://join/..."
+                          value={joinCode}
+                          onChange={(e) => setJoinCode(e.target.value)}
+                        />
+                        <button type="button" className="btn" onClick={handleJoinSession}>
+                          Join DJ
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <span className="field-label">Room Code</span>
+                    <div className="room-code-display">{snapshot.room_code}</div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button type="button" className="btn primary" onClick={handleCopyInvite}>
+                        Copy Invite Link
+                      </button>
+                      <button type="button" className="btn danger" onClick={handleDisconnect}>
+                        Disconnect
+                      </button>
+                    </div>
+                    <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+                      DJ 1 (Host): <strong>{snapshot.dj1_name}</strong> • DJ 2:{" "}
+                      <strong>{snapshot.dj2_name ?? "Waiting for partner..."}</strong>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="card">
+                <h2>Real-Time Network Diagnostics</h2>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                  <div>
+                    <span className="field-label">Connection Path</span>
+                    <strong className="mono">{snapshot.connection_type}</strong>
+                  </div>
+                  <div>
+                    <span className="field-label">Opus Bitrate</span>
+                    <strong className="mono">{snapshot.bitrate_kbps} kbps</strong>
+                  </div>
+                  <div>
+                    <span className="field-label">Network RTT</span>
+                    <strong className="mono">
+                      {snapshot.rtt_ms !== null ? `${snapshot.rtt_ms.toFixed(1)} ms` : "—"}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="field-label">Est. One-Way Net Delay</span>
+                    <strong className="mono">
+                      {snapshot.estimated_one_way_network_delay_ms !== null
+                        ? `~${snapshot.estimated_one_way_network_delay_ms.toFixed(1)} ms`
+                        : "—"}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="field-label">Est. Total Audible Latency</span>
+                    <strong className="mono">
+                      {snapshot.estimated_total_audio_latency_ms !== null
+                        ? `~${snapshot.estimated_total_audio_latency_ms.toFixed(0)} ms`
+                        : "—"}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="field-label">Jitter / Packet Loss</span>
+                    <strong className="mono">
+                      {snapshot.jitter_ms.toFixed(1)} ms / {snapshot.packet_loss_pct.toFixed(1)}%
+                    </strong>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Direct Master Mixer access on Main Screen (Section 12.3) */}
+            <MasterMixerPanel
+              snapshot={snapshot}
+              onSetChannel={(idx, patch) => {
+                void runCmd("set_mixer_channel", { channelIndex: idx, ...patch });
+              }}
+              onSetMaster={(patch) => {
+                void runCmd("set_mixer_master", patch);
+              }}
+              onClearClips={() => {
+                void runCmd("clear_clip_indicators");
+              }}
+              onStartRecording={(format) => {
+                void runCmd("start_multitrack_recording", {
+                  outputDir: recordingDir || null,
+                  format,
+                });
+              }}
+              onStopRecording={async () => {
+                const dir = await runCmd<string>("stop_multitrack_recording");
+                if (dir) setNoticeMsg(`Saved 3-track recording in ${dir}`);
+              }}
+            />
+          </div>
+        )}
+
+        {tab === "audio" && (
+          <AudioWizard
+            snapshot={snapshot}
+            devices={devices}
+            diagnostics={diagnostics}
+            selectedInput={selectedInput}
+            selectedOutput={selectedOutput}
+            onSelectDevices={(inId, outId) => {
+              setSelectedInput(inId);
+              setSelectedOutput(outId);
+              void runCmd("set_audio_devices", { inputId: inId, outputId: outId });
+            }}
+            onSetRemoteMonitorGain={(gainDb) => {
+              void runCmd("set_remote_monitor_gain", { gainDb });
+            }}
+            onSetProfile={(profile) => {
+              void runCmd("set_quality_profile", { profile });
+            }}
+            onRunDiagnostics={async () => {
+              const diag = await runCmd<DiagnosticDto[]>("run_audio_diagnostics");
+              if (diag) setDiagnostics(diag);
+            }}
+          />
+        )}
+
+        {tab === "mixer" && (
+          <MasterMixerPanel
+            snapshot={snapshot}
+            onSetChannel={(idx, patch) => {
+              void runCmd("set_mixer_channel", { channelIndex: idx, ...patch });
+            }}
+            onSetMaster={(patch) => {
+              void runCmd("set_mixer_master", patch);
+            }}
+            onClearClips={() => {
+              void runCmd("clear_clip_indicators");
+            }}
+            onStartRecording={(format) => {
+              void runCmd("start_multitrack_recording", {
+                outputDir: recordingDir || null,
+                format,
+              });
+            }}
+            onStopRecording={async () => {
+              const dir = await runCmd<string>("stop_multitrack_recording");
+              if (dir) setNoticeMsg(`Saved 3-track recording in ${dir}`);
+            }}
+          />
+        )}
+
+        {tab === "sync" && (
+          <SyncPanel
+            snapshot={snapshot}
+            compatibility={compatibility}
+            onSetSync={(role, tempoFollowing) => {
+              void runCmd("set_sync_config", { role, tempoFollowing });
+            }}
+          />
+        )}
+
+        {tab === "settings" && (
+          <div className="grid-2">
+            <div className="card">
+              <h2>Signaling &amp; Self-Hosting</h2>
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div>
+                  <label className="field-label" htmlFor="sig-url-input">
+                    Signaling Server WebSocket URL (use wss:// in production)
+                  </label>
+                  <input
+                    id="sig-url-input"
+                    className="input mono"
+                    value={signalingUrl}
+                    onChange={(e) => setSignalingUrl(e.target.value)}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={async () => {
+                    const ok = await runCmd("set_signaling_url", { url: signalingUrl });
+                    if (ok !== null) setNoticeMsg(`Updated signaling server to ${signalingUrl}`);
+                  }}
+                >
+                  Save Signaling URL
+                </button>
+
+                <div>
+                  <label className="field-label" htmlFor="rec-dir-input">
+                    Multitrack Recording Output Folder
+                  </label>
+                  <input
+                    id="rec-dir-input"
+                    className="input mono"
+                    placeholder="Default system temp / recordings folder"
+                    value={recordingDir}
+                    onChange={(e) => setRecordingDir(e.target.value)}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="card">
+              <h2>Virtual Audio Device &amp; Privacy</h2>
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div className={snapshot.b2b_master_installed ? "pill ok" : "warn-banner"}>
+                  B2B Master Driver:{" "}
+                  {snapshot.b2b_master_installed ? "Installed & Ready" : "Not Installed"}
+                </div>
+                <p style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                  <strong>macOS:</strong> Run <code>drivers/macos/scripts/install_macos_driver.sh</code>{" "}
+                  (installs signed Core Audio HAL plugin into <code>/Library/Audio/Plug-Ins/HAL</code>).
+                  <br />
+                  <strong>Windows:</strong> Run{" "}
+                  <code>drivers/windows/scripts/install_windows_driver.ps1</code> as Administrator
+                  (uses signed WaveRT package; never disables Secure Boot).
+                </p>
+                <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  Privacy Guarantee: All media is DTLS-SRTP encrypted. B2B Connect never scans your
+                  music library, never uploads local tracks, and never records without explicit
+                  manual activation.
+                </p>
+                <button type="button" className="btn" onClick={handleExportDiagnostics}>
+                  Copy Local Diagnostics JSON
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+};

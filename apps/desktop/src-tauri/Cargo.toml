@@ -1,0 +1,33 @@
+[package]
+name = "b2b-connect-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "B2B Connect Desktop Application (Tauri 2 Shell)"
+
+[lib]
+name = "b2b_connect_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+b2b-audio-protocol = { path = "../../../protocols/audio-protocol" }
+b2b-session-protocol = { path = "../../../protocols/session-protocol" }
+b2b-sync-protocol = { path = "../../../protocols/sync-protocol" }
+b2b-audio-capture = { path = "../../../crates/audio-capture" }
+b2b-audio-playback = { path = "../../../crates/audio-playback" }
+b2b-audio-mixer = { path = "../../../crates/audio-mixer" }
+b2b-recording-engine = { path = "../../../crates/recording-engine" }
+b2b-virtual-audio = { path = "../../../crates/virtual-audio" }
+b2b-network-engine = { path = "../../../crates/network-engine" }
+b2b-session-manager = { path = "../../../crates/session-manager" }
+b2b-sync-engine = { path = "../../../crates/sync-engine" }
+b2b-dj-integrations = { path = "../../../crates/dj-integrations" }
+b2b-telemetry = { path = "../../../crates/telemetry" }
+b2b-node = { path = "../../b2b-node" }
