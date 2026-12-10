@@ -1,0 +1,4 @@
+# Automatic Let's Encrypt TLS & WSS reverse proxy for B2B Connect Signaling Server
+{$SIGNALING_DOMAIN:localhost} {
+    reverse_proxy signaling:8787
+}

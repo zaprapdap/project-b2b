@@ -1,0 +1,11 @@
+[package]
+name = "b2b-recording-engine"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "Non-blocking 3-track WAV/FLAC multitrack recorder with Broadcast Wave metadata, crash recovery, and timeline manifest"
+
+[dependencies]
+b2b-audio-protocol = { path = "../../protocols/audio-protocol" }
+b2b-audio-engine = { path = "../audio-engine" }
+b2b-session-protocol = { path = "../../protocols/session-protocol" }

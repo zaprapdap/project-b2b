@@ -1,0 +1,9 @@
+[package]
+name = "b2b-network-engine"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "WebRTC-compatible encrypted media transport: ICE/STUN/TURN, OpenSSL 3 DTLS-SRTP, RTP/RTCP, SDP, adaptive bitrate"
+
+[dependencies]
+b2b-audio-protocol = { path = "../../protocols/audio-protocol" }

@@ -1,0 +1,16 @@
+<?xml version='1.0' encoding='utf-8'?>
+<MixxxControllerPreset mixxxVersion="2.4+" schemaVersion="1">
+    <info>
+        <name>B2B Connect Sync Bridge</name>
+        <author>B2B Connect Contributors</author>
+        <description>Exports active deck BPM, beat phase, and play state to B2B Connect (no library access).</description>
+        <license>GPL-3.0-or-later</license>
+    </info>
+    <controller id="B2BConnect">
+        <scriptfiles>
+            <file functionprefix="B2BConnect" filename="B2BConnect.scripts.js"/>
+        </scriptfiles>
+        <controls/>
+        <outputs/>
+    </controller>
+</MixxxControllerPreset>

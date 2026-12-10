@@ -1,0 +1,47 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>B2B Connect — Self-Hosted Signaling Admin</title>
+  <style>
+    body { background: #0d0f12; color: #eef2f7; font-family: system-ui, sans-serif; margin: 0; padding: 28px; }
+    .card { background: #141820; border: 1px solid #272e3c; border-radius: 10px; padding: 18px; max-width: 760px; margin-bottom: 16px; }
+    input, button { padding: 8px 12px; border-radius: 6px; border: 1px solid #272e3c; background: #1b202b; color: #eef2f7; }
+    button { background: #00d9a3; color: #062118; font-weight: 700; cursor: pointer; }
+    pre { background: #090b0f; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12.5px; color: #00e5a0; }
+  </style>
+</head>
+<body>
+  <h1>B2B Connect — Signaling Server Operator Status</h1>
+  <div class="card">
+    <label for="base">Signaling Server Base HTTP URL:</label>
+    <div style="display:flex;gap:8px;margin-top:8px;">
+      <input id="base" value="http://127.0.0.1:8787" style="flex:1;" />
+      <button onclick="poll()">Refresh Status</button>
+    </div>
+  </div>
+  <div class="card">
+    <h3>/healthz</h3>
+    <pre id="health">Click "Refresh Status" to query live server health.</pre>
+  </div>
+  <div class="card">
+    <h3>/metrics (Prometheus)</h3>
+    <pre id="metrics">—</pre>
+  </div>
+  <script>
+    async function poll() {
+      const base = document.getElementById('base').value.replace(/\/$/, '');
+      try {
+        const h = await fetch(base + '/healthz');
+        document.getElementById('health').textContent = await h.text();
+        const m = await fetch(base + '/metrics');
+        document.getElementById('metrics').textContent = await m.text();
+      } catch (e) {
+        document.getElementById('health').textContent = 'Error querying server: ' + e;
+      }
+    }
+  </script>
+</body>
+</html>

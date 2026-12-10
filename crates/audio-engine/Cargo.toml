@@ -1,0 +1,9 @@
+[package]
+name = "b2b-audio-engine"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "Callback-safe real-time audio engine primitives: SPSC ring buffers, sinc resampler, metering, jitter buffer"
+
+[dependencies]
+b2b-audio-protocol = { path = "../../protocols/audio-protocol" }

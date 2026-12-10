@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>B2B Connect captures stereo master audio from your DJ controller or audio interface to stream to your remote B2B partner and Master Mixer.</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>org.b2bconnect.desktop.invite</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>b2bconnect</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>

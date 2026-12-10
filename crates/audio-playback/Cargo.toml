@@ -1,0 +1,10 @@
+[package]
+name = "b2b-audio-playback"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "Cross-platform local DJ monitoring audio playback with independent remote gain and device recovery"
+
+[dependencies]
+b2b-audio-protocol = { path = "../../protocols/audio-protocol" }
+b2b-audio-engine = { path = "../audio-engine" }

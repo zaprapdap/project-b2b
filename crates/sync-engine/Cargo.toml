@@ -1,0 +1,10 @@
+[package]
+name = "b2b-sync-engine"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "Optional WAN clock synchronization, shared musical timeline, and real-time audio BPM/beat estimator"
+
+[dependencies]
+b2b-audio-protocol = { path = "../../protocols/audio-protocol" }
+b2b-sync-protocol = { path = "../../protocols/sync-protocol" }

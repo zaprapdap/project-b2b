@@ -1,0 +1,10 @@
+[package]
+name = "b2b-audio-mixer"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "32-bit float stereo Master Mixer with smoothed per-DJ faders, mute/solo, metering, and opt-in lookahead limiter"
+
+[dependencies]
+b2b-audio-protocol = { path = "../../protocols/audio-protocol" }
+b2b-audio-engine = { path = "../audio-engine" }

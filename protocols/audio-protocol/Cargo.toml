@@ -1,0 +1,6 @@
+[package]
+name = "b2b-audio-protocol"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR CC0-1.0"
+description = "Wire and engine audio protocol definitions for B2B Connect"

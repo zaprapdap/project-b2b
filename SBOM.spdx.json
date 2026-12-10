@@ -1,0 +1,144 @@
+{
+  "spdxVersion": "SPDX-2.3",
+  "dataLicense": "CC0-1.0",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "b2b-connect-0.1.0",
+  "documentNamespace": "https://github.com/zaprapdap/project-b2b/spdx/b2b-connect-0.1.0",
+  "creationInfo": {
+    "created": "2026-12-10T09:20:00Z",
+    "creators": [
+      "Organization: B2B Connect Contributors",
+      "Tool: B2B-Connect-Manual-Audit-1.0"
+    ],
+    "licenseListVersion": "3.25"
+  },
+  "packages": [
+    {
+      "SPDXID": "SPDXRef-Package-B2BConnect",
+      "name": "b2b-connect",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "https://github.com/zaprapdap/project-b2b",
+      "filesAnalyzed": false,
+      "licenseConcluded": "GPL-3.0-or-later",
+      "licenseDeclared": "GPL-3.0-or-later",
+      "copyrightText": "Copyright (c) 2026 B2B Connect Contributors"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-Protocols",
+      "name": "b2b-connect-protocols",
+      "versionInfo": "0.1.0",
+      "downloadLocation": "https://github.com/zaprapdap/project-b2b",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR CC0-1.0",
+      "licenseDeclared": "MIT OR CC0-1.0",
+      "copyrightText": "Copyright (c) 2026 B2B Connect Contributors"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-libopus",
+      "name": "libopus",
+      "versionInfo": "1.4",
+      "downloadLocation": "https://opus-codec.org/",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-3-Clause",
+      "licenseDeclared": "BSD-3-Clause",
+      "copyrightText": "Copyright (c) 2001-2024 Xiph.Org Foundation and contributors"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-OpenSSL",
+      "name": "openssl",
+      "versionInfo": "3.0.13",
+      "downloadLocation": "https://www.openssl.org/",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "licenseDeclared": "Apache-2.0",
+      "copyrightText": "Copyright (c) The OpenSSL Project Authors"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-libFLAC",
+      "name": "libflac",
+      "versionInfo": "1.4.3",
+      "downloadLocation": "https://xiph.org/flac/",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-3-Clause",
+      "licenseDeclared": "BSD-3-Clause",
+      "copyrightText": "Copyright (c) Xiph.Org Foundation"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-ALSA",
+      "name": "alsa-lib",
+      "versionInfo": "1.2.11",
+      "downloadLocation": "https://www.alsa-project.org/",
+      "filesAnalyzed": false,
+      "licenseConcluded": "LGPL-2.1-or-later",
+      "licenseDeclared": "LGPL-2.1-or-later",
+      "copyrightText": "Copyright (c) ALSA Project"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-Tauri",
+      "name": "tauri",
+      "versionInfo": "2.x",
+      "downloadLocation": "https://github.com/tauri-apps/tauri",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT OR Apache-2.0",
+      "licenseDeclared": "MIT OR Apache-2.0",
+      "copyrightText": "Copyright (c) Tauri Programme within The Commons Conservancy"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-React",
+      "name": "react",
+      "versionInfo": "19.x",
+      "downloadLocation": "https://github.com/facebook/react",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) Meta Platforms, Inc. and affiliates"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-coturn",
+      "name": "coturn",
+      "versionInfo": "4.6+",
+      "downloadLocation": "https://github.com/coturn/coturn",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-3-Clause",
+      "licenseDeclared": "BSD-3-Clause",
+      "copyrightText": "Copyright (c) coturn project"
+    }
+  ],
+  "relationships": [
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-Package-B2BConnect"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-B2BConnect",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-Protocols"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-B2BConnect",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-libopus"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-B2BConnect",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-OpenSSL"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-libFLAC",
+      "relationshipType": "OPTIONAL_DEPENDENCY_OF",
+      "relatedSpdxElement": "SPDXRef-Package-B2BConnect"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-B2BConnect",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-Tauri"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-B2BConnect",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-React"
+    }
+  ]
+}

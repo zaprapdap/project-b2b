@@ -1,0 +1,9 @@
+[package]
+name = "b2b-audio-codec"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "Real-time Opus music codec bindings (libopus) with FEC, PLC, and adaptive profiles"
+
+[dependencies]
+b2b-audio-protocol = { path = "../../protocols/audio-protocol" }

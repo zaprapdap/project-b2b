@@ -1,0 +1,11 @@
+[package]
+name = "b2b-dj-integrations"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "Modular DJ software adapters (Mixxx, VirtualDJ OS2L, Traktor MIDI Clock, Ableton Link local bridge, Universal Audio Analysis)"
+
+[dependencies]
+b2b-session-protocol = { path = "../../protocols/session-protocol" }
+b2b-sync-protocol = { path = "../../protocols/sync-protocol" }
+b2b-sync-engine = { path = "../sync-engine" }
