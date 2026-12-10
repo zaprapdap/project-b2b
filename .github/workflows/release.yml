@@ -94,23 +94,46 @@ jobs:
           echo "$opensslRoot" | Out-File -FilePath $env:GITHUB_PATH -Append
           vcpkg install opus:x64-windows libflac:x64-windows
           echo "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-      - name: Build Windows Virtual Audio Bridge (b2b_win_bridge.exe)
+      - name: Build Windows Virtual Audio Bridge & 1-Click Driver Setup (.exe)
         shell: cmd
         run: |
-          cl /nologo /W3 /O2 /I drivers\shared /I drivers\windows\driver drivers\windows\bridge\b2b_win_bridge.c /Fe:b2b_win_bridge.exe
-      - name: Stage Runtime DLLs for End-User Windows Bundle
+          cl /nologo /W3 /O2 /I drivers\shared /I drivers\windows\driver drivers\windows\bridge\b2b_win_bridge.c /Fe:b2b_win_bridge.exe /link /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup
+          cl /nologo /W4 /WX /O2 /utf-8 drivers\windows\installer\b2b_driver_setup.c /Fe:B2BMaster-Driver-Setup.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:NO /MANIFESTINPUT:drivers\windows\installer\b2b_driver_setup.manifest user32.lib advapi32.lib shell32.lib setupapi.lib newdev.lib cfgmgr32.lib
+      - name: Stage Driver Installer, Bridge & Runtime DLLs into Tauri NSIS Bundle
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist-win-runtime | Out-Null
-          Copy-Item b2b_win_bridge.exe dist-win-runtime\
+          $resDriver = "apps\desktop\src-tauri\resources\driver"
+          $resRuntime = "apps\desktop\src-tauri\resources\runtime"
+          New-Item -ItemType Directory -Force -Path dist-win-runtime, $resDriver, $resRuntime | Out-Null
+
+          foreach ($dst in @("dist-win-runtime", $resDriver)) {
+            Copy-Item B2BMaster-Driver-Setup.exe $dst\ -Force
+            Copy-Item b2b_win_bridge.exe $dst\ -Force
+            Copy-Item drivers\windows\driver\B2BMaster.inf $dst\ -Force
+            foreach ($signedFile in @("B2BMaster.sys", "B2BMaster.cat")) {
+              $cand = "drivers\windows\driver\x64\Release\$signedFile"
+              if (Test-Path $cand) {
+                Copy-Item $cand $dst\ -Force
+              }
+            }
+          }
+
+          $copiedDlls = 0
           foreach ($dir in @("$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin", "$env:OPENSSL_DIR\bin", "$env:OPENSSL_DIR")) {
             if (Test-Path $dir) {
               Get-ChildItem -Path $dir -Filter "*.dll" -ErrorAction SilentlyContinue |
                 Where-Object { $_.Name -match "^(opus|FLAC|libFLAC|ogg|libssl|libcrypto)" } |
-                Copy-Item -Destination dist-win-runtime\ -Force
+                ForEach-Object {
+                  Copy-Item $_.FullName -Destination dist-win-runtime\ -Force
+                  Copy-Item $_.FullName -Destination $resRuntime\ -Force
+                  $copiedDlls++
+                }
             }
           }
-      - name: Build Tauri 2 Desktop App (.msi / .exe)
+          if ($copiedDlls -gt 0 -and (Test-Path "$resRuntime\README.txt")) {
+            Remove-Item "$resRuntime\README.txt" -Force
+          }
+      - name: Build Tauri 2 Desktop App (All-in-One NSIS .exe)
         working-directory: apps/desktop
         run: |
           npm install
@@ -119,6 +142,5 @@ jobs:
         with:
           name: b2b-connect-windows
           path: |
-            apps/desktop/src-tauri/target/release/bundle/msi/*.msi
             apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
             dist-win-runtime/*

@@ -12,6 +12,7 @@ jq empty \
   apps/desktop/package.json \
   apps/desktop/tsconfig.json \
   apps/desktop/src-tauri/tauri.conf.json \
+  apps/desktop/src-tauri/tauri.windows.conf.json \
   apps/desktop/src-tauri/capabilities/default.json
 
 echo "==> 2. Validating shell scripts..."

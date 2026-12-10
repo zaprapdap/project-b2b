@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 pub mod commands;
+pub mod driver_installer;
 pub mod state;
 
 use state::DesktopEngineState;
@@ -15,6 +16,8 @@ pub fn run() {
             commands::list_audio_devices,
             commands::run_audio_diagnostics,
             commands::get_dj_compatibility,
+            commands::get_driver_installer_status,
+            commands::launch_driver_installer,
             commands::set_audio_devices,
             commands::set_quality_profile,
             commands::set_signaling_url,

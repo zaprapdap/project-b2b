@@ -192,6 +192,7 @@ pub struct DesktopEngineState {
     // Background OS probes & zero-syscall cached snapshot for 100 ms UI polling
     pub b2b_master_installed: Arc<AtomicBool>,
     pub obs_detected: Arc<AtomicBool>,
+    pub driver_setup_in_progress: Arc<AtomicBool>,
     pub cached_snapshot: Arc<Mutex<EngineSnapshotDto>>,
     pub last_capture_error: Arc<Mutex<Option<CaptureError>>>,
 
@@ -306,6 +307,7 @@ impl DesktopEngineState {
             idle_virtual_master: Arc::new(Mutex::new(VirtualMasterProducer::open_default().ok())),
             b2b_master_installed: Arc::new(AtomicBool::new(false)),
             obs_detected: Arc::new(AtomicBool::new(false)),
+            driver_setup_in_progress: Arc::new(AtomicBool::new(false)),
             cached_snapshot: Arc::new(Mutex::new(initial_snap)),
             last_capture_error: Arc::new(Mutex::new(None)),
             audio_cmd_tx: Mutex::new(audio_cmd_tx),
@@ -331,6 +333,9 @@ impl DesktopEngineState {
                     let obs = detect_obs_process();
                     st.b2b_master_installed.store(installed, Ordering::Relaxed);
                     st.obs_detected.store(obs, Ordering::Relaxed);
+                    if installed && !st.driver_setup_in_progress.load(Ordering::Acquire) {
+                        crate::driver_installer::ensure_windows_bridge_running(&st.log);
+                    }
                     drop(st);
 
                     for _ in 0..25 {

@@ -42,6 +42,16 @@ export interface DjCompatDto {
   honest_notes: string;
 }
 
+export interface DriverInstallerStatusDto {
+  platform: string;
+  installed: boolean;
+  installer_available: boolean;
+  installer_path: string | null;
+  can_install: boolean;
+  can_uninstall: boolean;
+  message: string;
+}
+
 export interface EngineSnapshotDto {
   session_active: boolean;
   room_code: string | null;

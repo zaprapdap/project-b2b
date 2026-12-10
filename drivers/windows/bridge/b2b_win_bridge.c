@@ -5,6 +5,9 @@
  * (`drivers/shared/b2b_shm_ring.h`) and feeds them to `\\.\B2BMasterAudio` via
  * `IOCTL_B2B_WRITE_AUDIO_FRAMES`. Automatically recovers across app restart, sleep/wake,
  * and stale producer heartbeats using unified `%LOCALAPPDATA%\B2BConnect\b2b_connect_master_v1.shm`.
+ *
+ * Compiled with `/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup` so running at login via
+ * `HKLM\...\Run` or from B2B Connect never opens a visible console window.
  */
 
 #ifdef _WIN32
@@ -17,14 +20,43 @@
 #include "../../shared/b2b_shm_ring.h"
 #include "../driver/b2b_master_driver.h"
 
+#define B2B_BRIDGE_MUTEX_NAME_A "Local\\B2BConnectMasterBridgeMutex"
+#define B2B_BRIDGE_STOP_EVENT_A "Local\\B2BConnectMasterBridgeStop"
+
 static volatile LONG g_running = 1;
+static HANDLE g_stop_event = NULL;
 
 static BOOL WINAPI ctrl_handler(DWORD ctrl_type) {
-    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_CLOSE_EVENT ||
+        ctrl_type == CTRL_LOGOFF_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
         InterlockedExchange(&g_running, 0);
+        if (g_stop_event) {
+            SetEvent(g_stop_event);
+        }
         return TRUE;
     }
     return FALSE;
+}
+
+static BOOL should_keep_running(void) {
+    if (InterlockedCompareExchange(&g_running, 1, 1) != 1) {
+        return FALSE;
+    }
+    if (g_stop_event && WaitForSingleObject(g_stop_event, 0) == WAIT_OBJECT_0) {
+        InterlockedExchange(&g_running, 0);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void sleep_interruptible(DWORD ms) {
+    if (g_stop_event) {
+        if (WaitForSingleObject(g_stop_event, ms) == WAIT_OBJECT_0) {
+            InterlockedExchange(&g_running, 0);
+        }
+    } else {
+        Sleep(ms);
+    }
 }
 
 static uint64_t b2b_win_now_unix_ns(void) {
@@ -64,6 +96,19 @@ static void resolve_default_shm_path(int argc, char **argv, char *out, size_t ca
 }
 
 int main(int argc, char **argv) {
+    /* Enforce single instance per user session so HKLM Run + B2B Connect never race */
+    HANDLE h_mutex = CreateMutexA(NULL, FALSE, B2B_BRIDGE_MUTEX_NAME_A);
+    if (h_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(h_mutex);
+        return 0;
+    }
+
+    /* Named stop event allows B2BMaster-Driver-Setup.exe to request graceful shutdown */
+    g_stop_event = CreateEventA(NULL, TRUE, FALSE, B2B_BRIDGE_STOP_EVENT_A);
+    if (g_stop_event) {
+        ResetEvent(g_stop_event);
+    }
+
     char shm_path[MAX_PATH * 2];
     resolve_default_shm_path(argc, argv, shm_path, sizeof(shm_path));
     SetConsoleCtrlHandler(ctrl_handler, TRUE);
@@ -77,7 +122,7 @@ int main(int argc, char **argv) {
 
     float block[480 * 2]; /* 10 ms stereo frames @ 48 kHz */
 
-    while (InterlockedCompareExchange(&g_running, 1, 1) == 1) {
+    while (should_keep_running()) {
         if (h_dev == INVALID_HANDLE_VALUE) {
             h_dev = CreateFileA(
                 B2B_WIN_DEVICE_USER_PATH,
@@ -89,7 +134,7 @@ int main(int argc, char **argv) {
                 NULL
             );
             if (h_dev == INVALID_HANDLE_VALUE) {
-                Sleep(500);
+                sleep_interruptible(500);
                 continue;
             }
         }
@@ -105,21 +150,21 @@ int main(int argc, char **argv) {
                 NULL
             );
             if (h_file == INVALID_HANDLE_VALUE) {
-                Sleep(250);
+                sleep_interruptible(250);
                 continue;
             }
             LARGE_INTEGER fsz;
             if (!GetFileSizeEx(h_file, &fsz) || (uint64_t)fsz.QuadPart < sizeof(B2BMasterShmV1)) {
                 CloseHandle(h_file);
                 h_file = INVALID_HANDLE_VALUE;
-                Sleep(250);
+                sleep_interruptible(250);
                 continue;
             }
             h_map = CreateFileMappingA(h_file, NULL, PAGE_READWRITE, 0, (DWORD)sizeof(B2BMasterShmV1), NULL);
             if (!h_map) {
                 CloseHandle(h_file);
                 h_file = INVALID_HANDLE_VALUE;
-                Sleep(250);
+                sleep_interruptible(250);
                 continue;
             }
             shm = (B2BMasterShmV1 *)MapViewOfFile(h_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(B2BMasterShmV1));
@@ -130,7 +175,7 @@ int main(int argc, char **argv) {
                 CloseHandle(h_file);
                 h_map = NULL;
                 h_file = INVALID_HANDLE_VALUE;
-                Sleep(250);
+                sleep_interruptible(250);
                 continue;
             }
             last_epoch = B2B_LOAD_ACQ(&shm->producer_epoch);
@@ -160,11 +205,11 @@ int main(int argc, char **argv) {
             if (!ok) {
                 CloseHandle(h_dev);
                 h_dev = INVALID_HANDLE_VALUE;
-                Sleep(250);
+                sleep_interruptible(250);
                 continue;
             }
         }
-        Sleep(5);
+        sleep_interruptible(5);
     }
 
     if (shm) {
@@ -174,6 +219,8 @@ int main(int argc, char **argv) {
     if (h_map) CloseHandle(h_map);
     if (h_file != INVALID_HANDLE_VALUE) CloseHandle(h_file);
     if (h_dev != INVALID_HANDLE_VALUE) CloseHandle(h_dev);
+    if (g_stop_event) CloseHandle(g_stop_event);
+    if (h_mutex) CloseHandle(h_mutex);
     return 0;
 }
 

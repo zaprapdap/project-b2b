@@ -46,6 +46,7 @@ jobs:
             apps/desktop/package.json \
             apps/desktop/tsconfig.json \
             apps/desktop/src-tauri/tauri.conf.json \
+            apps/desktop/src-tauri/tauri.windows.conf.json \
             apps/desktop/src-tauri/capabilities/default.json
           bash -n drivers/macos/scripts/*.sh scripts/verify_all.sh
 
@@ -61,7 +62,7 @@ jobs:
         run: cargo check
 
   windows-full:
-    name: Windows Core Workspace, Bridge & Tauri 2 Desktop (windows-latest)
+    name: Windows Core Workspace, Bridge, Driver Installer & Tauri 2 Desktop (windows-latest)
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -128,7 +129,20 @@ jobs:
 
       - name: Compile-check Windows SHM-to-IOCTL bridge (b2b_win_bridge.c)
         shell: cmd
-        run: cl /nologo /W3 /O2 /I drivers/shared /I drivers/windows/driver drivers/windows/bridge/b2b_win_bridge.c /Fe:target/b2b_win_bridge.exe
+        run: cl /nologo /W3 /O2 /I drivers/shared /I drivers/windows/driver drivers/windows/bridge/b2b_win_bridge.c /Fe:target/b2b_win_bridge.exe /link /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup
+
+      - name: Compile & smoke-test 1-click Windows Driver Installer (B2BMaster-Driver-Setup.exe)
+        shell: cmd
+        run: cl /nologo /W4 /WX /O2 /utf-8 drivers\windows\installer\b2b_driver_setup.c /Fe:target\B2BMaster-Driver-Setup.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:NO /MANIFESTINPUT:drivers\windows\installer\b2b_driver_setup.manifest user32.lib advapi32.lib shell32.lib setupapi.lib newdev.lib cfgmgr32.lib
+
+      - name: Verify B2BMaster-Driver-Setup.exe --verify --silent runtime behavior
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath "target\B2BMaster-Driver-Setup.exe" -ArgumentList "--verify", "--silent" -NoNewWindow -Wait -PassThru
+          Write-Host "B2BMaster-Driver-Setup.exe --verify --silent exited with code $($proc.ExitCode)"
+          if ($proc.ExitCode -ne 1) {
+            throw "Expected exit code 1 (driver not installed on CI runner), got $($proc.ExitCode)"
+          }
 
       - name: Type-check & build React frontend
         working-directory: apps/desktop

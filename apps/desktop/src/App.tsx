@@ -5,6 +5,7 @@ import type {
   DeviceInventoryDto,
   DiagnosticDto,
   DjCompatDto,
+  DriverInstallerStatusDto,
   EngineSnapshotDto,
   NavTab,
 } from "./types/engine";
@@ -78,6 +79,8 @@ export const App: React.FC = () => {
   const [devices, setDevices] = useState<DeviceInventoryDto>({ inputs: [], outputs: [] });
   const [diagnostics, setDiagnostics] = useState<DiagnosticDto[]>([]);
   const [compatibility, setCompatibility] = useState<DjCompatDto[]>([]);
+  const [driverStatus, setDriverStatus] = useState<DriverInstallerStatusDto | null>(null);
+  const [driverBusy, setDriverBusy] = useState(false);
   const [selectedInput, setSelectedInput] = useState("default");
   const [selectedOutput, setSelectedOutput] = useState("default");
 
@@ -98,12 +101,18 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const refreshDriverStatus = useCallback(async () => {
+    const st = await runCmd<DriverInstallerStatusDto>("get_driver_installer_status");
+    if (st) setDriverStatus(st);
+    const inv = await runCmd<DeviceInventoryDto>("list_audio_devices");
+    if (inv) setDevices(inv);
+  }, [runCmd]);
+
   useEffect(() => {
     void (async () => {
       const sigUrl = await runCmd<string>("get_signaling_url");
       if (sigUrl) setSignalingUrl(sigUrl);
-      const inv = await runCmd<DeviceInventoryDto>("list_audio_devices");
-      if (inv) setDevices(inv);
+      await refreshDriverStatus();
       const diag = await runCmd<DiagnosticDto[]>("run_audio_diagnostics");
       if (diag) setDiagnostics(diag);
       const compat = await runCmd<DjCompatDto[]>("get_dj_compatibility");
@@ -118,7 +127,23 @@ export const App: React.FC = () => {
         });
     }, 100);
     return () => window.clearInterval(timer);
-  }, [runCmd]);
+  }, [runCmd, refreshDriverStatus]);
+
+  useEffect(() => {
+    void refreshDriverStatus();
+  }, [snapshot.b2b_master_installed, refreshDriverStatus]);
+
+  const handleDriverAction = async (action: "install" | "repair" | "uninstall") => {
+    if (driverBusy) return;
+    setDriverBusy(true);
+    try {
+      const msg = await runCmd<string>("launch_driver_installer", { action });
+      if (msg) setNoticeMsg(msg);
+    } finally {
+      await refreshDriverStatus();
+      setDriverBusy(false);
+    }
+  };
 
   const handleCreateSession = async () => {
     const res = await runCmd<EngineSnapshotDto>("create_b2b_session", { djName });
@@ -356,6 +381,8 @@ export const App: React.FC = () => {
             snapshot={snapshot}
             devices={devices}
             diagnostics={diagnostics}
+            driverStatus={driverStatus}
+            driverBusy={driverBusy}
             selectedInput={selectedInput}
             selectedOutput={selectedOutput}
             onSelectDevices={(inId, outId) => {
@@ -372,6 +399,12 @@ export const App: React.FC = () => {
             onRunDiagnostics={async () => {
               const diag = await runCmd<DiagnosticDto[]>("run_audio_diagnostics");
               if (diag) setDiagnostics(diag);
+            }}
+            onDriverAction={(action) => {
+              void handleDriverAction(action);
+            }}
+            onRefreshDriverStatus={() => {
+              void refreshDriverStatus();
             }}
           />
         )}
@@ -456,21 +489,76 @@ export const App: React.FC = () => {
             <div className="card">
               <h2>Virtual Audio Device &amp; Privacy</h2>
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                <div className={snapshot.b2b_master_installed ? "pill ok" : "warn-banner"}>
+                <div
+                  className={
+                    snapshot.b2b_master_installed
+                      ? "pill ok"
+                      : driverStatus?.platform === "linux"
+                        ? "pill"
+                        : "warn-banner"
+                  }
+                >
                   B2B Master Driver:{" "}
-                  {snapshot.b2b_master_installed ? "Installed & Ready" : "Not Installed"}
+                  {snapshot.b2b_master_installed
+                    ? "Installed & Ready"
+                    : driverStatus?.platform === "linux"
+                      ? "Linux Shared-Memory / PipeWire Mode"
+                      : "Not Installed"}
                 </div>
-                <p style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                  <strong>macOS:</strong> Run <code>drivers/macos/scripts/install_macos_driver.sh</code>{" "}
-                  to install <code>B2BMaster.driver</code> into <code>/Library/Audio/Plug-Ins/HAL</code>{" "}
-                  (release builds require Apple Developer ID signing &amp; notarization).
+                {driverStatus && (
+                  <p style={{ fontSize: 12.5, color: "var(--text-secondary)", margin: 0 }}>
+                    {driverStatus.message}
+                  </p>
+                )}
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+                  {driverStatus?.platform !== "linux" && (
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={driverBusy || !driverStatus?.can_install}
+                      onClick={() =>
+                        void handleDriverAction(
+                          snapshot.b2b_master_installed ? "repair" : "install"
+                        )
+                      }
+                    >
+                      {driverBusy
+                        ? "Running Driver Setup..."
+                        : snapshot.b2b_master_installed
+                          ? "Repair B2B Master Driver"
+                          : "Install B2B Master Driver"}
+                    </button>
+                  )}
+                  {driverStatus?.can_uninstall && (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={driverBusy}
+                      onClick={() => void handleDriverAction("uninstall")}
+                    >
+                      Uninstall Driver
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={driverBusy}
+                    onClick={() => void refreshDriverStatus()}
+                  >
+                    Refresh Status
+                  </button>
+                </div>
+                <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: 0 }}>
+                  <strong>Windows:</strong> Official releases bundle{" "}
+                  <code>B2BMaster-Driver-Setup.exe</code> inside the 1-click Windows{" "}
+                  <code>.exe</code> installer (signed via Microsoft Partner Center; never disables
+                  Secure Boot).
                   <br />
-                  <strong>Windows:</strong> Run{" "}
-                  <code>drivers/windows/scripts/install_windows_driver.ps1</code> as Administrator
-                  to install the WaveRT <code>B2BMaster.sys</code> package (public distribution
-                  requires Microsoft Partner Center attestation signing; never disables Secure Boot).
+                  <strong>macOS:</strong> Official releases include{" "}
+                  <code>B2BMaster-macOS.pkg</code> for <code>/Library/Audio/Plug-Ins/HAL</code>{" "}
+                  (Apple Developer ID signed &amp; notarized).
                 </p>
-                <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                <p style={{ fontSize: 12, color: "var(--text-muted)", margin: 0 }}>
                   Privacy Guarantee: All media is DTLS-SRTP encrypted. B2B Connect never scans your
                   music library, never uploads local tracks, and never records without explicit
                   manual activation.

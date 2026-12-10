@@ -3,6 +3,7 @@ import React, { useState } from "react";
 import type {
   DeviceInventoryDto,
   DiagnosticDto,
+  DriverInstallerStatusDto,
   EngineSnapshotDto,
 } from "../types/engine";
 import { StereoMeterBar } from "./StereoMeterBar";
@@ -11,12 +12,16 @@ interface Props {
   snapshot: EngineSnapshotDto;
   devices: DeviceInventoryDto;
   diagnostics: DiagnosticDto[];
+  driverStatus: DriverInstallerStatusDto | null;
+  driverBusy: boolean;
   selectedInput: string;
   selectedOutput: string;
   onSelectDevices: (inputId: string, outputId: string) => void;
   onSetRemoteMonitorGain: (gainDb: number) => void;
   onSetProfile: (profile: string) => void;
   onRunDiagnostics: () => void;
+  onDriverAction: (action: "install" | "repair" | "uninstall") => void;
+  onRefreshDriverStatus: () => void;
 }
 
 const STEPS = [
@@ -32,12 +37,16 @@ export const AudioWizard: React.FC<Props> = ({
   snapshot,
   devices,
   diagnostics,
+  driverStatus,
+  driverBusy,
   selectedInput,
   selectedOutput,
   onSelectDevices,
   onSetRemoteMonitorGain,
   onSetProfile,
   onRunDiagnostics,
+  onDriverAction,
+  onRefreshDriverStatus,
 }) => {
   const [step, setStep] = useState<number>(0);
 
@@ -190,10 +199,61 @@ export const AudioWizard: React.FC<Props> = ({
               Verify that the dedicated <strong>B2B Master</strong> virtual audio device is
               registered with your operating system.
             </p>
-            <div className={snapshot.b2b_master_installed ? "pill ok" : "warn-banner"}>
+            <div
+              className={
+                snapshot.b2b_master_installed
+                  ? "pill ok"
+                  : driverStatus?.platform === "linux"
+                    ? "pill"
+                    : "warn-banner"
+              }
+            >
               {snapshot.b2b_master_installed
                 ? "B2B Master virtual audio device is installed and visible to the OS."
-                : "B2B Master virtual audio device is not currently detected in OS audio devices. Run the platform driver installer from Settings -> Virtual Audio Device."}
+                : driverStatus?.platform === "linux"
+                  ? "Linux shared-memory / PipeWire monitor mode active (no kernel driver required)."
+                  : "B2B Master virtual audio device is not currently detected in OS audio devices."}
+            </div>
+            {driverStatus && (
+              <p style={{ fontSize: 12.5, color: "var(--text-secondary)", margin: 0 }}>
+                {driverStatus.message}
+              </p>
+            )}
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+              {driverStatus?.platform !== "linux" && (
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={driverBusy || !driverStatus?.can_install}
+                  onClick={() =>
+                    onDriverAction(snapshot.b2b_master_installed ? "repair" : "install")
+                  }
+                >
+                  {driverBusy
+                    ? "Running Driver Setup..."
+                    : snapshot.b2b_master_installed
+                      ? "Repair B2B Master Driver"
+                      : "Install B2B Master Driver"}
+                </button>
+              )}
+              {driverStatus?.can_uninstall && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={driverBusy}
+                  onClick={() => onDriverAction("uninstall")}
+                >
+                  Uninstall Driver
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn"
+                disabled={driverBusy}
+                onClick={onRefreshDriverStatus}
+              >
+                Refresh Status
+              </button>
             </div>
           </div>
         )}

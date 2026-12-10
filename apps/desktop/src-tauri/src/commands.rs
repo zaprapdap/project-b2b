@@ -6,6 +6,10 @@
 //! asynchronously on Tauri's blocking pool so the WebView UI thread never freezes.
 //! Mixer faders, mute/solo, limiter toggle, and monitor gain update lock-free atomics directly.
 
+use crate::driver_installer::{
+    inspect_driver_installer, launch_driver_installer as run_driver_installer,
+    DriverInstallerStatusDto,
+};
 use crate::state::{
     AudioDeviceCmd, DesktopEngineState, DeviceDto, DiagnosticDto, DjCompatDto, EngineSnapshotDto,
 };
@@ -45,6 +49,48 @@ pub fn run_audio_diagnostics(state: State<'_, Arc<DesktopEngineState>>) -> Vec<D
 #[tauri::command]
 pub fn get_dj_compatibility(state: State<'_, Arc<DesktopEngineState>>) -> Vec<DjCompatDto> {
     state.compatibility_matrix()
+}
+
+#[tauri::command]
+pub async fn get_driver_installer_status() -> Result<DriverInstallerStatusDto, String> {
+    tauri::async_runtime::spawn_blocking(inspect_driver_installer)
+        .await
+        .map_err(|e| format!("driver status check failed: {}", e))
+}
+
+#[tauri::command]
+pub async fn launch_driver_installer(
+    state: State<'_, Arc<DesktopEngineState>>,
+    action: String,
+) -> Result<String, String> {
+    use std::sync::atomic::Ordering;
+
+    struct SetupFlagGuard(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for SetupFlagGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    if state
+        .driver_setup_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("B2B Master driver setup is already running.".into());
+    }
+
+    let st = Arc::clone(state.inner());
+    let flag_guard = SetupFlagGuard(Arc::clone(&st.driver_setup_in_progress));
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = flag_guard;
+        let res = run_driver_installer(&action, &st.log);
+        let installed = b2b_virtual_audio::is_b2b_master_device_installed();
+        st.b2b_master_installed.store(installed, Ordering::Relaxed);
+        res
+    })
+    .await
+    .map_err(|e| format!("driver installer worker failed: {}", e))?
 }
 
 #[tauri::command]
