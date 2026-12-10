@@ -37,7 +37,7 @@ b2b-connect/
 ## 2. Building & Testing Core Workspace
 
 ### Linux (Ubuntu 24.04 / Debian 12+)
-Prerequisites: `rustc`, `cargo`, `gcc`/`clang`, `libssl-dev`, `libopus0`, `libflac12`, `libasound2`.
+Prerequisites: `rustc`, `cargo`, `gcc`/`clang`, `libssl-dev`, `libopus-dev`, `libflac-dev`, `libasound2-dev`.
 ```bash
 ./scripts/verify_all.sh
 ```

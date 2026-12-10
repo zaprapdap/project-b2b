@@ -62,18 +62,26 @@ fn load_flac_lib() -> io::Result<&'static FlacLib> {
     let res = FLAC_LIB.get_or_init(|| unsafe {
         let candidates: &[&str] = if cfg!(target_os = "macos") {
             &[
+                "libFLAC.14.dylib",
                 "libFLAC.12.dylib",
                 "libFLAC.dylib",
+                "/opt/homebrew/lib/libFLAC.dylib",
+                "/opt/homebrew/lib/libFLAC.14.dylib",
                 "/opt/homebrew/lib/libFLAC.12.dylib",
+                "/usr/local/lib/libFLAC.dylib",
                 "/usr/local/lib/libFLAC.12.dylib",
             ]
         } else if cfg!(target_os = "windows") {
-            &["libFLAC.dll", "FLAC.dll"]
+            &["FLAC.dll", "libFLAC.dll", "libFLAC-14.dll", "libFLAC-12.dll"]
         } else {
             &[
+                "libFLAC.so.14",
                 "libFLAC.so.12",
                 "libFLAC.so",
+                "/usr/lib/x86_64-linux-gnu/libFLAC.so.14",
                 "/usr/lib/x86_64-linux-gnu/libFLAC.so.12",
+                "/usr/lib/aarch64-linux-gnu/libFLAC.so.14",
+                "/usr/lib/aarch64-linux-gnu/libFLAC.so.12",
             ]
         };
 

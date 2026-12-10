@@ -9,11 +9,11 @@
 #include <string.h>
 
 #include <openssl/bio.h>
+#include <openssl/ec.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
-#include <openssl/sha.h>
 #include <openssl/srtp.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -25,12 +25,14 @@ int b2b_rand_bytes(uint8_t *buf, size_t len) {
 
 int b2b_sha1(const uint8_t *data, size_t len, uint8_t out[20]) {
     if (!out) return -1;
-    return SHA1(data, len, out) != NULL ? 0 : -1;
+    unsigned int out_len = 0;
+    return EVP_Digest(data, len, out, &out_len, EVP_sha1(), NULL) == 1 && out_len == 20 ? 0 : -1;
 }
 
 int b2b_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
     if (!out) return -1;
-    return SHA256(data, len, out) != NULL ? 0 : -1;
+    unsigned int out_len = 0;
+    return EVP_Digest(data, len, out, &out_len, EVP_sha256(), NULL) == 1 && out_len == 32 ? 0 : -1;
 }
 
 int b2b_md5(const uint8_t *data, size_t len, uint8_t out[16]) {
@@ -137,8 +139,8 @@ static int generate_ephemeral_cert(EVP_PKEY **pkey_out, X509 **cert_out) {
     if (serial == 0) serial = 1;
     ASN1_INTEGER_set_uint64(X509_get_serialNumber(x509), serial);
 
-    X509_gmtime_adj(X509_get_notBefore(x509), -300);
-    X509_gmtime_adj(X509_get_notAfter(x509), 86400L * 7L);
+    X509_gmtime_adj(X509_getm_notBefore(x509), -300);
+    X509_gmtime_adj(X509_getm_notAfter(x509), 86400L * 7L);
     X509_set_pubkey(x509, pkey);
 
     X509_NAME *name = X509_get_subject_name(x509);

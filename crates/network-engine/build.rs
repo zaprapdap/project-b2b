@@ -17,15 +17,55 @@ fn main() {
         let win_obj = out_dir.join("openssl_dtls_shim.obj");
         let cc = env::var("CC").unwrap_or_else(|_| "cl".to_string());
         let mut cmd = Command::new(&cc);
+
+        let mut search_roots: Vec<PathBuf> = Vec::new();
         if let Ok(openssl_dir) = env::var("OPENSSL_DIR") {
-            cmd.arg(format!("/I{}\\include", openssl_dir));
-            for sub in ["lib", "lib\\VC\\x64\\MD", "lib\\VC\\x64\\MT"] {
-                let candidate = PathBuf::from(&openssl_dir).join(sub);
-                if candidate.exists() {
-                    println!("cargo:rustc-link-search=native={}", candidate.display());
+            if !openssl_dir.trim().is_empty() {
+                search_roots.push(PathBuf::from(openssl_dir));
+            }
+        }
+        for fallback in [
+            "C:\\Program Files\\OpenSSL-Win64",
+            "C:\\Program Files\\OpenSSL",
+            "C:\\OpenSSL-Win64",
+        ] {
+            search_roots.push(PathBuf::from(fallback));
+        }
+
+        let mut found_inc: Option<PathBuf> = None;
+        let mut found_lib: Option<PathBuf> = None;
+        for root in &search_roots {
+            let inc = root.join("include");
+            if found_inc.is_none() && inc.join("openssl").join("ssl.h").exists() {
+                found_inc = Some(inc);
+            }
+            if found_lib.is_none() {
+                for sub in ["lib\\VC\\x64\\MD", "lib", "lib\\VC\\x64\\MT", "lib\\VC"] {
+                    let cand = root.join(sub);
+                    if cand.join("libssl.lib").exists() && cand.join("libcrypto.lib").exists() {
+                        found_lib = Some(cand);
+                        break;
+                    }
                 }
             }
         }
+
+        let inc_dir = found_inc.unwrap_or_else(|| {
+            panic!(
+                "OpenSSL headers (include\\openssl\\ssl.h) not found in {:?}",
+                search_roots
+            )
+        });
+        let lib_dir = found_lib.unwrap_or_else(|| {
+            panic!(
+                "OpenSSL MSVC libraries (libssl.lib + libcrypto.lib) not found in {:?}",
+                search_roots
+            )
+        });
+
+        cmd.arg("/I").arg(&inc_dir);
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
+
         let status = cmd
             .args([
                 "/nologo",

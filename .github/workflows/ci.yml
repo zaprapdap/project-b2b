@@ -24,7 +24,7 @@ jobs:
 
       - name: Install Linux audio & crypto libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libopus0 libflac12t64 libssl-dev libasound2-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libopus-dev libflac-dev libssl-dev libasound2-dev pkg-config
 
       - name: Install macOS audio & crypto libraries
         if: runner.os == 'macOS'
@@ -38,12 +38,40 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          if (-not (Test-Path "C:\Program Files\OpenSSL-Win64\include\openssl\ssl.h")) {
-            choco install openssl --no-progress -y
+          function Find-OpenSslRoot {
+            $candidates = @(
+              "C:\Program Files\OpenSSL-Win64",
+              "C:\Program Files\OpenSSL",
+              "C:\OpenSSL-Win64",
+              "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
+            )
+            foreach ($dir in $candidates) {
+              if ((Test-Path "$dir\include\openssl\ssl.h") -and (
+                  (Test-Path "$dir\lib\VC\x64\MD\libssl.lib") -or
+                  (Test-Path "$dir\lib\libssl.lib")
+              )) {
+                return $dir
+              }
+            }
+            return $null
           }
-          $opensslRoot = "C:\Program Files\OpenSSL-Win64"
+
+          $opensslRoot = Find-OpenSslRoot
+          if (-not $opensslRoot) {
+            choco install openssl --force --no-progress -y
+            $opensslRoot = Find-OpenSslRoot
+          }
+          if (-not $opensslRoot) {
+            vcpkg install openssl:x64-windows
+            $opensslRoot = Find-OpenSslRoot
+          }
+          if (-not $opensslRoot) {
+            throw "Failed to locate OpenSSL headers and MSVC libssl.lib on Windows"
+          }
+          Write-Host "Using OpenSSL root: $opensslRoot"
           echo "OPENSSL_DIR=$opensslRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
           echo "$opensslRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          echo "$opensslRoot" | Out-File -FilePath $env:GITHUB_PATH -Append
 
           vcpkg install opus:x64-windows libflac:x64-windows
           $vcpkgBin = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin"
@@ -82,7 +110,7 @@ jobs:
 
       - name: Install Linux Tauri system deps
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libopus0 libflac12t64
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libopus-dev libflac-dev
 
       - name: Install macOS crypto/audio deps
         if: runner.os == 'macOS'
@@ -96,12 +124,40 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          if (-not (Test-Path "C:\Program Files\OpenSSL-Win64\include\openssl\ssl.h")) {
-            choco install openssl --no-progress -y
+          function Find-OpenSslRoot {
+            $candidates = @(
+              "C:\Program Files\OpenSSL-Win64",
+              "C:\Program Files\OpenSSL",
+              "C:\OpenSSL-Win64",
+              "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
+            )
+            foreach ($dir in $candidates) {
+              if ((Test-Path "$dir\include\openssl\ssl.h") -and (
+                  (Test-Path "$dir\lib\VC\x64\MD\libssl.lib") -or
+                  (Test-Path "$dir\lib\libssl.lib")
+              )) {
+                return $dir
+              }
+            }
+            return $null
           }
-          $opensslRoot = "C:\Program Files\OpenSSL-Win64"
+
+          $opensslRoot = Find-OpenSslRoot
+          if (-not $opensslRoot) {
+            choco install openssl --force --no-progress -y
+            $opensslRoot = Find-OpenSslRoot
+          }
+          if (-not $opensslRoot) {
+            vcpkg install openssl:x64-windows
+            $opensslRoot = Find-OpenSslRoot
+          }
+          if (-not $opensslRoot) {
+            throw "Failed to locate OpenSSL headers and MSVC libssl.lib on Windows"
+          }
+          Write-Host "Using OpenSSL root: $opensslRoot"
           echo "OPENSSL_DIR=$opensslRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
           echo "$opensslRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          echo "$opensslRoot" | Out-File -FilePath $env:GITHUB_PATH -Append
 
       - name: Type-check & build React frontend
         working-directory: apps/desktop
