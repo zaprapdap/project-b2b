@@ -2,7 +2,7 @@
 /* Shared kernel/user-mode IOCTL contract for the Windows B2B Master WaveRT Virtual Audio Driver.
  *
  * All audio mixing, limiting, metering, and networking remain strictly in user-mode Rust.
- * The kernel driver ONLY transfers pre-mixed 48 kHz stereo float32/PCM frames into a
+ * The kernel driver ONLY transfers pre-mixed 48 kHz stereo float32 frames into a
  * minimal WaveRT capture cyclic buffer visible to OBS Studio, Audacity, Reaper, etc.
  */
 
@@ -11,7 +11,9 @@
 
 #ifdef _KERNEL_MODE
 #include <ntddk.h>
+#include <wdmsec.h>
 #include <portcls.h>
+#include <stdunk.h>
 #include <ks.h>
 #include <ksmedia.h>
 #else
@@ -41,9 +43,9 @@
 #define IOCTL_B2B_QUERY_STATUS \
     CTL_CODE(FILE_DEVICE_B2B_AUDIO, 0x802, METHOD_BUFFERED, FILE_READ_DATA)
 
-/* Reset kernel ring cursors cleanly on sleep/wake or B2B Connect restart */
+/* Reset kernel ring cursors cleanly on sleep/wake or B2B Connect restart (METHOD_BUFFERED) */
 #define IOCTL_B2B_RESET_RING \
-    CTL_CODE(FILE_DEVICE_B2B_AUDIO, 0x803, METHOD_NEITHER, FILE_WRITE_DATA)
+    CTL_CODE(FILE_DEVICE_B2B_AUDIO, 0x803, METHOD_BUFFERED, FILE_WRITE_DATA)
 
 typedef struct _B2B_WIN_DRIVER_STATUS {
     unsigned int version;

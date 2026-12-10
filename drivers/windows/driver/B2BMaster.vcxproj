@@ -37,7 +37,7 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <ItemDefinitionGroup>
     <Link>
-      <AdditionalDependencies>%(AdditionalDependencies);portcls.lib;ksguid.lib</AdditionalDependencies>
+      <AdditionalDependencies>%(AdditionalDependencies);portcls.lib;ksguid.lib;wdmsec.lib;stdunk.lib</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>

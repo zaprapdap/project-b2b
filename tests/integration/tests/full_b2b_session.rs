@@ -187,3 +187,93 @@ fn full_b2b_session_audio_mixer_virtual_master_recording_and_sync() {
     let _ = fs::remove_file(&shm_path);
     let _ = fs::remove_dir_all(&rec_dir);
 }
+
+#[test]
+fn cancellable_host_wait_dynamic_profile_and_shared_controls() {
+    use b2b_audio_mixer::{ChannelControls, MasterControls};
+    use b2b_audio_playback::MonitorControls;
+    use b2b_node::{wait_for_peer_joined, RuntimeSharedControls};
+    use b2b_sync_protocol::SyncRole;
+    use b2b_telemetry::DiagnosticLog;
+    use b2b_virtual_audio::VirtualMasterProducer;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let mut srv_cfg = SignalingServerConfig::default();
+    srv_cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+    let mut server = SignalingServerHandle::start(srv_cfg).unwrap();
+    let ws_url = server.ws_url();
+
+    let shm_path = std::env::temp_dir().join("b2b_e2e_shared_ctrl.shm");
+    let _ = fs::remove_file(&shm_path);
+
+    let dj1_ctrl = ChannelControls::new("dj1", -3.0);
+    let dj2_ctrl = ChannelControls::new("dj2", 0.0);
+    let master_ctrl = MasterControls::new();
+    let monitor_ctrl = MonitorControls::new();
+    let vm = VirtualMasterProducer::open_at(&shm_path).unwrap();
+
+    let shared = RuntimeSharedControls {
+        dj1_ctrl: Arc::clone(&dj1_ctrl),
+        dj2_ctrl: Arc::clone(&dj2_ctrl),
+        master_ctrl: Arc::clone(&master_ctrl),
+        monitor_ctrl: Arc::clone(&monitor_ctrl),
+        virtual_master: Some(vm),
+        sync_role: SyncRole::Master,
+        tempo_following: false,
+        log: DiagnosticLog::new(64),
+    };
+
+    let (mut host, mut sig) = B2BPeerRuntime::host_with_controls(
+        &ws_url,
+        "DJ SharedCtrl",
+        AudioQualityProfile::Performance,
+        shared,
+    )
+    .unwrap();
+
+    // 1. Verify shared Arc controls bind lock-free without needing separate mutations
+    dj1_ctrl.set_gain_db(-6.0);
+    master_ctrl.set_limiter_enabled(true);
+    assert!((host.dj1_controls().gain_db() - (-6.0)).abs() < 1e-4);
+    assert!(host.master_controls().is_limiter_enabled());
+
+    // 2. Verify host waiting for guest cancels cleanly in < 1s without hanging
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_t = Arc::clone(&cancel);
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(120));
+        cancel_t.store(true, Ordering::Release);
+    });
+    let t0 = Instant::now();
+    let wait_res = wait_for_peer_joined(&mut sig, &cancel);
+    canceller.join().unwrap();
+    assert!(wait_res.is_err(), "expected cancellation error");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "cancellable wait took too long: {:?}",
+        t0.elapsed()
+    );
+    sig.close();
+
+    // 3. Verify dynamic quality profile switching updates encoder, decoder, and scratch buffers
+    for prof in [
+        AudioQualityProfile::HighQuality,
+        AudioQualityProfile::UnstableConnection,
+        AudioQualityProfile::Performance,
+    ] {
+        host.apply_quality_profile(prof).unwrap();
+        let silence = vec![0.0f32; host.frame_size().interleaved_len()];
+        host.process_tick(&silence).unwrap();
+    }
+
+    // 4. Verify single-owner virtual master can be reclaimed cleanly on disconnect
+    let reclaimed = host.take_virtual_master();
+    assert!(reclaimed.is_some());
+    drop(reclaimed);
+    drop(host);
+    server.stop();
+    let _ = fs::remove_file(&shm_path);
+}
+

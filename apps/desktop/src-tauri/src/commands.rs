@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Typed Tauri 2 IPC commands bridging the React frontend to the decoupled Rust audio engine.
+//!
+//! All network I/O (`create_b2b_session`, `join_b2b_session`) and disk I/O
+//! (`start_multitrack_recording`, `stop_multitrack_recording`, `disconnect_session`) run
+//! asynchronously on Tauri's blocking pool so the WebView UI thread never freezes.
+//! Mixer faders, mute/solo, limiter toggle, and monitor gain update lock-free atomics directly.
 
-use crate::state::{DesktopEngineState, DeviceDto, DiagnosticDto, DjCompatDto, EngineSnapshotDto};
+use crate::state::{
+    AudioDeviceCmd, DesktopEngineState, DeviceDto, DiagnosticDto, DjCompatDto, EngineSnapshotDto,
+};
 use b2b_audio_protocol::AudioQualityProfile;
-use b2b_node::B2BPeerRuntime;
-use b2b_recording_engine::RecordingFormat;
 use b2b_sync_protocol::SyncRole;
 use serde::Serialize;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::State;
 
@@ -20,6 +24,11 @@ pub struct DeviceInventoryDto {
 #[tauri::command]
 pub fn get_engine_snapshot(state: State<'_, Arc<DesktopEngineState>>) -> EngineSnapshotDto {
     state.snapshot()
+}
+
+#[tauri::command]
+pub fn get_signaling_url(state: State<'_, Arc<DesktopEngineState>>) -> String {
+    state.signaling_url.lock().unwrap().clone()
 }
 
 #[tauri::command]
@@ -46,6 +55,12 @@ pub fn set_audio_devices(
 ) -> Result<(), String> {
     *state.selected_input_id.lock().unwrap() = input_id.clone();
     *state.selected_output_id.lock().unwrap() = output_id.clone();
+    if let Ok(tx) = state.audio_cmd_tx.lock() {
+        let _ = tx.send(AudioDeviceCmd::SetDevices {
+            input_id: input_id.clone(),
+            output_id: output_id.clone(),
+        });
+    }
     state.log.info(
         "audio",
         format!("Selected capture='{}', monitor='{}'", input_id, output_id),
@@ -63,15 +78,13 @@ pub fn set_quality_profile(
     *state.quality_profile.lock().unwrap() = parsed;
     if let Ok(mut guard) = state.active_runtime.lock() {
         if let Some(ref mut rt) = *guard {
-            rt.encoder
-                .apply_profile(parsed)
-                .map_err(|e| e.to_string())?;
-            rt.jitter_buffer.update_profile(parsed.config());
+            rt.apply_quality_profile(parsed)?;
         }
     }
     state
         .log
         .info("audio", format!("Audio quality profile -> {}", profile));
+    let _ = state.refresh_snapshot_now();
     Ok(())
 }
 
@@ -86,59 +99,36 @@ pub fn set_signaling_url(
 }
 
 #[tauri::command]
-pub fn create_b2b_session(
+pub async fn create_b2b_session(
     state: State<'_, Arc<DesktopEngineState>>,
     dj_name: String,
 ) -> Result<EngineSnapshotDto, String> {
-    let url = state.signaling_url.lock().unwrap().clone();
-    let profile = *state.quality_profile.lock().unwrap();
-    let (rt, mut sig) = B2BPeerRuntime::host_and_connect(&url, &dj_name, profile, None)?;
-
-    // Spawn background SDP negotiation wait so UI immediately shows room code & invite URL
-    let rt_arc = Arc::clone(&state.active_runtime);
-    *rt_arc.lock().unwrap() = Some(rt);
-    let log = state.log.clone();
-    std::thread::Builder::new()
-        .name("b2b-host-negotiate".into())
-        .spawn(move || {
-            let mut active = rt_arc.lock().unwrap();
-            if let Some(ref mut host_rt) = *active {
-                if let Err(e) = host_rt.negotiate_as_host(&mut sig) {
-                    log.error("session", format!("Host SDP negotiation failed: {}", e));
-                }
-            }
-        })
-        .map_err(|e| e.to_string())?;
-
-    Ok(state.snapshot())
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.create_session_blocking(dj_name))
+        .await
+        .map_err(|e| format!("session creation worker failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn join_b2b_session(
+pub async fn join_b2b_session(
     state: State<'_, Arc<DesktopEngineState>>,
     room_or_invite: String,
     dj_name: String,
 ) -> Result<EngineSnapshotDto, String> {
-    let url = state.signaling_url.lock().unwrap().clone();
-    let profile = *state.quality_profile.lock().unwrap();
-    let (mut rt, mut sig) =
-        B2BPeerRuntime::join_and_prepare(&url, &room_or_invite, &dj_name, profile)?;
-    rt.negotiate_as_guest(&mut sig)?;
-    *state.active_runtime.lock().unwrap() = Some(rt);
-    Ok(state.snapshot())
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.join_session_blocking(room_or_invite, dj_name))
+        .await
+        .map_err(|e| format!("session join worker failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn disconnect_session(state: State<'_, Arc<DesktopEngineState>>) -> EngineSnapshotDto {
-    if let Ok(mut guard) = state.active_runtime.lock() {
-        if let Some(mut rt) = guard.take() {
-            if rt.recorder.is_some() {
-                let _ = rt.stop_recording();
-            }
-        }
-    }
-    state.log.info("session", "Disconnected from B2B session");
-    state.snapshot()
+pub async fn disconnect_session(
+    state: State<'_, Arc<DesktopEngineState>>,
+) -> Result<EngineSnapshotDto, String> {
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.disconnect_blocking())
+        .await
+        .map_err(|e| format!("disconnect worker failed: {}", e))
 }
 
 #[tauri::command]
@@ -149,31 +139,20 @@ pub fn set_mixer_channel(
     muted: Option<bool>,
     solo: Option<bool>,
 ) -> Result<(), String> {
-    let apply = |ctrl: &Arc<b2b_audio_mixer::ChannelControls>| {
-        if let Some(g) = gain_db {
-            ctrl.set_gain_db(g);
-        }
-        if let Some(m) = muted {
-            ctrl.set_muted(m);
-        }
-        if let Some(s) = solo {
-            ctrl.set_solo(s);
-        }
-    };
-
-    let idle = match channel_index {
+    // Shared Arc<ChannelControls> updates both idle and active mixers lock-free!
+    let ctrl = match channel_index {
         0 => &state.dj1_ctrl,
         1 => &state.dj2_ctrl,
         _ => return Err("invalid channel index".into()),
     };
-    apply(idle);
-
-    if let Ok(guard) = state.active_runtime.lock() {
-        if let Some(ref rt) = *guard {
-            if let Some(ch) = rt.mixer.channel_controls(channel_index) {
-                apply(&ch);
-            }
-        }
+    if let Some(g) = gain_db {
+        ctrl.set_gain_db(g);
+    }
+    if let Some(m) = muted {
+        ctrl.set_muted(m);
+    }
+    if let Some(s) = solo {
+        ctrl.set_solo(s);
     }
     Ok(())
 }
@@ -185,22 +164,15 @@ pub fn set_mixer_master(
     muted: Option<bool>,
     limiter_enabled: Option<bool>,
 ) -> Result<(), String> {
-    let apply = |ctrl: &Arc<b2b_audio_mixer::MasterControls>| {
-        if let Some(g) = gain_db {
-            ctrl.set_gain_db(g);
-        }
-        if let Some(m) = muted {
-            ctrl.set_muted(m);
-        }
-        if let Some(l) = limiter_enabled {
-            ctrl.set_limiter_enabled(l);
-        }
-    };
-    apply(&state.master_ctrl);
-    if let Ok(guard) = state.active_runtime.lock() {
-        if let Some(ref rt) = *guard {
-            apply(&rt.master_controls());
-        }
+    // Shared Arc<MasterControls> updates both idle and active mixers lock-free!
+    if let Some(g) = gain_db {
+        state.master_ctrl.set_gain_db(g);
+    }
+    if let Some(m) = muted {
+        state.master_ctrl.set_muted(m);
+    }
+    if let Some(l) = limiter_enabled {
+        state.master_ctrl.set_limiter_enabled(l);
     }
     Ok(())
 }
@@ -210,12 +182,8 @@ pub fn set_remote_monitor_gain(
     state: State<'_, Arc<DesktopEngineState>>,
     gain_db: f32,
 ) -> Result<(), String> {
+    // Shared Arc<MonitorControls> updates live playback worker lock-free!
     state.monitor_ctrl.set_remote_gain_db(gain_db);
-    if let Ok(guard) = state.active_runtime.lock() {
-        if let Some(ref rt) = *guard {
-            rt.monitor_controls.set_remote_gain_db(gain_db);
-        }
-    }
     Ok(())
 }
 
@@ -230,43 +198,25 @@ pub fn clear_clip_indicators(state: State<'_, Arc<DesktopEngineState>>) {
 }
 
 #[tauri::command]
-pub fn start_multitrack_recording(
+pub async fn start_multitrack_recording(
     state: State<'_, Arc<DesktopEngineState>>,
     output_dir: Option<String>,
     format: String,
 ) -> Result<(), String> {
-    let fmt = match format.as_str() {
-        "wav_float32" => RecordingFormat::WavFloat32,
-        "wav_pcm24" => RecordingFormat::WavPcm24,
-        "flac_24bit" => RecordingFormat::Flac24,
-        _ => return Err(format!("unsupported recording format '{}'", format)),
-    };
-    *state.recording_format.lock().unwrap() = fmt;
-    let dir = match output_dir {
-        Some(d) if !d.trim().is_empty() => {
-            let p = PathBuf::from(d);
-            *state.recording_dir.lock().unwrap() = p.clone();
-            p
-        }
-        _ => state.recording_dir.lock().unwrap().clone(),
-    };
-    let mut guard = state.active_runtime.lock().unwrap();
-    let Some(ref mut rt) = *guard else {
-        return Err("connect to a session before starting multitrack recording".into());
-    };
-    rt.start_recording(dir, fmt)
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.start_recording_blocking(output_dir, format))
+        .await
+        .map_err(|e| format!("recording start worker failed: {}", e))?
 }
 
 #[tauri::command]
-pub fn stop_multitrack_recording(
+pub async fn stop_multitrack_recording(
     state: State<'_, Arc<DesktopEngineState>>,
 ) -> Result<String, String> {
-    let mut guard = state.active_runtime.lock().unwrap();
-    let Some(ref mut rt) = *guard else {
-        return Err("no active session".into());
-    };
-    let summary = rt.stop_recording()?;
-    Ok(summary.session_dir.display().to_string())
+    let st = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || st.stop_recording_blocking())
+        .await
+        .map_err(|e| format!("recording stop worker failed: {}", e))?
 }
 
 #[tauri::command]
@@ -277,12 +227,15 @@ pub fn set_sync_config(
 ) -> Result<(), String> {
     let parsed_role =
         SyncRole::from_str_name(&role).ok_or_else(|| format!("invalid sync role '{}'", role))?;
+    *state.idle_sync_role.lock().unwrap() = parsed_role;
+    *state.idle_sync_tempo_following.lock().unwrap() = tempo_following;
     if let Ok(mut guard) = state.active_runtime.lock() {
         if let Some(ref mut rt) = *guard {
             rt.sync_engine.set_role(parsed_role);
             rt.sync_engine.set_tempo_following(tempo_following);
         }
     }
+    let _ = state.refresh_snapshot_now();
     Ok(())
 }
 

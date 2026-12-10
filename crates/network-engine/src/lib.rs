@@ -13,11 +13,14 @@ pub mod stun_ice;
 pub mod transport;
 pub mod turn;
 
-pub use crypto::{base64_encode, hmac_sha1, random_bytes, random_hex, sha1, sha256};
+pub use crypto::{
+    base64_encode, hmac_sha1, md5, random_bytes, random_hex, sha1, sha256, Aes128CtrCtx,
+    CryptoError, TlsClientStream, TlsTestServerAcceptor,
+};
 pub use sdp::{DtlsSetup, SessionDescription};
-pub use stun_ice::{CandidateType, IceCandidate};
+pub use stun_ice::{discover_local_lan_ipv4, query_stun_srflx, CandidateType, IceCandidate};
 pub use transport::{
-    AdaptiveBitrateController, ConnectionType, NetworkImpairment, NetworkMetrics, PeerTransport,
-    TransportError, TransportEvent, TransportState,
+    AdaptiveBitrateController, ConnectionType, IceServerEndpoint, NetworkImpairment,
+    NetworkMetrics, PeerTransport, TransportError, TransportEvent, TransportState,
 };
 pub use turn::{mint_coturn_credentials, EphemeralTurnCredentials, TurnAllocation};

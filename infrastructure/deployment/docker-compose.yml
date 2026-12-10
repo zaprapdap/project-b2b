@@ -12,6 +12,7 @@ services:
       B2B_STUN_URLS: "stun:${PUBLIC_DOMAIN:-localhost}:3478"
       B2B_TURN_URLS: "turn:${PUBLIC_DOMAIN:-localhost}:3478?transport=udp,turns:${PUBLIC_DOMAIN:-localhost}:5349?transport=tcp"
       B2B_COTURN_SECRET: "${B2B_COTURN_SECRET:-CHANGE_ME_TO_STRONG_RANDOM_HEX_SECRET}"
+      B2B_TRUSTED_PROXIES: "127.0.0.1,::1,172.16.0.0/12"
     ports:
       - "127.0.0.1:8787:8787"
 
@@ -21,6 +22,8 @@ services:
     network_mode: host
     volumes:
       - ../coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
+      # Mount TLS certs for turns:// (port 5349) in production, then uncomment cert/pkey in turnserver.conf:
+      # - ${COTURN_CERTS_DIR:-./certs}:/etc/coturn/certs:ro
     command: ["-c", "/etc/coturn/turnserver.conf"]
 
   caddy:

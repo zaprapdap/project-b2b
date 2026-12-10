@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Native macOS Core Audio HAL input enumeration and AUHAL / Process Tap capture backend.
+//! Native macOS Core Audio HAL input enumeration and live AUHAL capture backend.
 //!
-//! Compiled on `target_os = "macos"` against `CoreAudio.framework` and `CoreFoundation.framework`.
+//! Compiled on `target_os = "macos"` against `CoreAudio`, `AudioToolbox`, `AudioUnit`,
+//! and `CoreFoundation` frameworks via `csrc/coreaudio_capture_shim.c`.
 
-use crate::{AudioInputDevice, CaptureSourceKind};
+use crate::{AudioInputDevice, CaptureConfig, CaptureError, CaptureSource, CaptureSourceKind};
 use b2b_audio_protocol::INTERNAL_SAMPLE_RATE;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 
 type OSStatus = i32;
@@ -43,7 +44,11 @@ struct AudioBuffer {
     data: *mut c_void,
 }
 
-#[link(name = "CoreAudio", kind = "framework")]
+#[repr(C)]
+struct B2BCaCaptureRaw {
+    _private: [u8; 0],
+}
+
 extern "C" {
     fn AudioObjectGetPropertyDataSize(
         in_object_id: AudioObjectID,
@@ -61,10 +66,7 @@ extern "C" {
         io_data_size: *mut u32,
         out_data: *mut c_void,
     ) -> OSStatus;
-}
 
-#[link(name = "CoreFoundation", kind = "framework")]
-extern "C" {
     fn CFStringGetCString(
         the_string: *const c_void,
         buffer: *mut c_char,
@@ -72,11 +74,23 @@ extern "C" {
         encoding: u32,
     ) -> bool;
     fn CFRelease(cf: *const c_void);
+
+    fn b2b_ca_capture_open(
+        device_uid: *const c_char,
+        out_sample_rate: *mut u32,
+        out_channels: *mut u32,
+        out_status: *mut i32,
+    ) -> *mut B2BCaCaptureRaw;
+    fn b2b_ca_capture_read(cap: *mut B2BCaCaptureRaw, dst: *mut f32, max_frames: u32) -> i32;
+    fn b2b_ca_capture_close(cap: *mut B2BCaCaptureRaw);
 }
 
 const K_CFSTRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
-unsafe fn read_cfstring_prop(dev_id: AudioObjectID, selector: AudioObjectPropertySelector) -> Option<String> {
+unsafe fn read_cfstring_prop(
+    dev_id: AudioObjectID,
+    selector: AudioObjectPropertySelector,
+) -> Option<String> {
     let addr = AudioObjectPropertyAddress {
         selector,
         scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
@@ -95,8 +109,13 @@ unsafe fn read_cfstring_prop(dev_id: AudioObjectID, selector: AudioObjectPropert
     if status != 0 || cf_str.is_null() {
         return None;
     }
-    let mut buf = [0i8; 256];
-    let ok = CFStringGetCString(cf_str, buf.as_mut_ptr(), buf.len() as isize, K_CFSTRING_ENCODING_UTF8);
+    let mut buf = [0 as c_char; 256];
+    let ok = CFStringGetCString(
+        cf_str,
+        buf.as_mut_ptr(),
+        buf.len() as isize,
+        K_CFSTRING_ENCODING_UTF8,
+    );
     CFRelease(cf_str);
     if ok {
         Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
@@ -233,4 +252,74 @@ pub fn enumerate_coreaudio_inputs() -> Vec<AudioInputDevice> {
         }
     }
     out
+}
+
+pub struct CoreAudioCaptureSource {
+    raw: *mut B2BCaCaptureRaw,
+    sample_rate: u32,
+    channels: usize,
+    device_id: String,
+}
+
+unsafe impl Send for CoreAudioCaptureSource {}
+
+impl CoreAudioCaptureSource {
+    pub fn open(config: &CaptureConfig) -> Result<Self, CaptureError> {
+        let c_uid = CString::new(config.device_id.as_str())
+            .map_err(|_| CaptureError::DeviceNotFound(config.device_id.clone()))?;
+        let mut sr = INTERNAL_SAMPLE_RATE;
+        let mut ch = 2u32;
+        let mut status = 0i32;
+        let raw = unsafe { b2b_ca_capture_open(c_uid.as_ptr(), &mut sr, &mut ch, &mut status) };
+        if raw.is_null() {
+            if status == 0x21646576u32 as i32 {
+                // '!dev' = kAudioHardwareBadDeviceError
+                return Err(CaptureError::DeviceNotFound(config.device_id.clone()));
+            }
+            if status == -10851 || status == 0x73746F70u32 as i32 {
+                return Err(CaptureError::PermissionDenied {
+                    platform_hint: "Grant Microphone access to B2B Connect in macOS System Settings -> Privacy & Security -> Microphone.".into(),
+                });
+            }
+            return Err(CaptureError::BackendUnavailable(format!(
+                "Core Audio AUHAL capture open failed (OSStatus={})",
+                status
+            )));
+        }
+        Ok(Self {
+            raw,
+            sample_rate: sr.max(8_000),
+            channels: (ch as usize).max(1),
+            device_id: config.device_id.clone(),
+        })
+    }
+}
+
+impl CaptureSource for CoreAudioCaptureSource {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn channels(&self) -> usize {
+        self.channels
+    }
+    fn read_interleaved(&mut self, dst: &mut [f32]) -> Result<usize, CaptureError> {
+        let max_frames = (dst.len() / self.channels) as u32;
+        if max_frames == 0 {
+            return Ok(0);
+        }
+        let n = unsafe { b2b_ca_capture_read(self.raw, dst.as_mut_ptr(), max_frames) };
+        if n < 0 {
+            return Err(CaptureError::DeviceDisconnected(self.device_id.clone()));
+        }
+        Ok(n as usize)
+    }
+}
+
+impl Drop for CoreAudioCaptureSource {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { b2b_ca_capture_close(self.raw) };
+            self.raw = ptr::null_mut();
+        }
+    }
 }

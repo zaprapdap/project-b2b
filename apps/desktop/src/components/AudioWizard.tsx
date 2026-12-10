@@ -103,6 +103,9 @@ export const AudioWizard: React.FC<Props> = ({
                 value={selectedOutput}
                 onChange={(e) => onSelectDevices(selectedInput, e.target.value)}
               >
+                {devices.outputs.length === 0 && (
+                  <option value="default">System Default Monitoring Output (48 kHz Stereo)</option>
+                )}
                 {devices.outputs.map((d) => (
                   <option key={d.id} value={d.id}>
                     [{d.host_api}] {d.name} ({d.channels}ch @ {d.sample_rate} Hz)

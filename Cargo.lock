@@ -68,12 +68,15 @@ dependencies = [
 name = "b2b-integration-tests"
 version = "0.1.0"
 dependencies = [
+ "b2b-audio-mixer",
+ "b2b-audio-playback",
  "b2b-audio-protocol",
  "b2b-network-engine",
  "b2b-node",
  "b2b-recording-engine",
  "b2b-signaling-server",
  "b2b-sync-protocol",
+ "b2b-telemetry",
  "b2b-virtual-audio",
 ]
 

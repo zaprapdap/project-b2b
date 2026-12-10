@@ -126,9 +126,9 @@
       "relatedSpdxElement": "SPDXRef-Package-OpenSSL"
     },
     {
-      "spdxElementId": "SPDXRef-Package-B2BConnect",
+      "spdxElementId": "SPDXRef-Package-libFLAC",
       "relationshipType": "OPTIONAL_DEPENDENCY_OF",
-      "relatedSpdxElement": "SPDXRef-Package-libFLAC"
+      "relatedSpdxElement": "SPDXRef-Package-B2BConnect"
     },
     {
       "spdxElementId": "SPDXRef-Package-B2BConnect",

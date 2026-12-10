@@ -414,6 +414,14 @@ impl OpusMusicDecoder {
         })
     }
 
+    pub fn frame_size(&self) -> OpusFrameSize {
+        self.frame_size
+    }
+
+    pub fn set_frame_size(&mut self, frame_size: OpusFrameSize) {
+        self.frame_size = frame_size;
+    }
+
     /// Decode a received Opus packet (or recover the previous lost packet via `decode_fec = true`).
     pub fn decode_f32(
         &mut self,

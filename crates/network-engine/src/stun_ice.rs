@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! RFC 5389/8489 STUN codec and RFC 8445 ICE candidate & connectivity check helpers.
+//! RFC 5389/8489 STUN codec, STUN server-reflexive (srflx) discovery, LAN host IP discovery,
+//! and RFC 8445 ICE candidate & connectivity check helpers.
 
-use crate::crypto::{constant_time_eq, hmac_sha1, random_bytes};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use crate::crypto::{constant_time_eq, hmac_sha1, random_bytes, CryptoError};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
 
 pub const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 pub const STUN_BINDING_REQUEST: u16 = 0x0001;
@@ -63,8 +65,12 @@ impl StunMessage {
             .map(|a| a.value.as_slice())
     }
 
-    /// Encode STUN packet, optionally appending `MESSAGE-INTEGRITY` (HMAC-SHA1) and `FINGERPRINT` (CRC32).
-    pub fn encode(&self, integrity_key: Option<&[u8]>, add_fingerprint: bool) -> Vec<u8> {
+    /// Encode STUN packet with fallible HMAC-SHA1 error propagation.
+    pub fn try_encode(
+        &self,
+        integrity_key: Option<&[u8]>,
+        add_fingerprint: bool,
+    ) -> Result<Vec<u8>, CryptoError> {
         let mut body = Vec::new();
         for attr in &self.attributes {
             write_attr(&mut body, attr.attr_type, &attr.value);
@@ -79,7 +85,7 @@ impl StunMessage {
         pkt.extend_from_slice(&body);
 
         if let Some(key) = integrity_key {
-            let mac = hmac_sha1(key, &pkt);
+            let mac = hmac_sha1(key, &pkt)?;
             write_attr(&mut pkt, ATTR_MESSAGE_INTEGRITY, &mac);
         }
 
@@ -93,7 +99,13 @@ impl StunMessage {
             pkt[2..4].copy_from_slice(&total_body_len.to_be_bytes());
         }
 
-        pkt
+        Ok(pkt)
+    }
+
+    /// Encode STUN packet, optionally appending `MESSAGE-INTEGRITY` (HMAC-SHA1) and `FINGERPRINT` (CRC32).
+    pub fn encode(&self, integrity_key: Option<&[u8]>, add_fingerprint: bool) -> Vec<u8> {
+        self.try_encode(integrity_key, add_fingerprint)
+            .unwrap_or_default()
     }
 
     pub fn parse(raw: &[u8]) -> Option<Self> {
@@ -110,7 +122,7 @@ impl StunMessage {
         }
         let msg_type = u16::from_be_bytes([raw[0], raw[1]]);
         let msg_len = u16::from_be_bytes([raw[2], raw[3]]) as usize;
-        if 20 + msg_len > raw.len() {
+        if (msg_len % 4) != 0 || 20 + msg_len > raw.len() {
             return None;
         }
         let mut tx_id = [0u8; 12];
@@ -159,13 +171,42 @@ impl StunMessage {
                 let mut header_and_prefix = raw[..offset].to_vec();
                 let adjusted_len = (offset - 20 + 24) as u16;
                 header_and_prefix[2..4].copy_from_slice(&adjusted_len.to_be_bytes());
-                let expected = hmac_sha1(key, &header_and_prefix);
+                let Ok(expected) = hmac_sha1(key, &header_and_prefix) else {
+                    return false;
+                };
                 return constant_time_eq(&expected, &raw[offset + 4..offset + 24]);
             }
             let padded = (attr_len + 3) & !3;
             offset = offset + 4 + padded;
         }
         false
+    }
+
+    /// Verify RFC 5389 §15.5 `FINGERPRINT` CRC-32 XOR `0x5354554e`.
+    /// Returns `true` if valid, `false` if missing or corrupted.
+    pub fn verify_fingerprint(raw: &[u8]) -> bool {
+        if raw.len() < 28 {
+            return false;
+        }
+        let msg_len = u16::from_be_bytes([raw[2], raw[3]]) as usize;
+        if msg_len < 8 || 20 + msg_len > raw.len() {
+            return false;
+        }
+        let end = 20 + msg_len;
+        let fp_offset = end - 8;
+        let attr_type = u16::from_be_bytes([raw[fp_offset], raw[fp_offset + 1]]);
+        let attr_len = u16::from_be_bytes([raw[fp_offset + 2], raw[fp_offset + 3]]);
+        if attr_type != ATTR_FINGERPRINT || attr_len != 4 {
+            return false;
+        }
+        let received = u32::from_be_bytes([
+            raw[fp_offset + 4],
+            raw[fp_offset + 5],
+            raw[fp_offset + 6],
+            raw[fp_offset + 7],
+        ]);
+        let expected = crc32_ieee(&raw[..fp_offset]) ^ 0x5354_554E;
+        received == expected
     }
 }
 
@@ -222,6 +263,116 @@ pub fn decode_xor_addr(val: &[u8], tx_id: &[u8; 12]) -> Option<SocketAddr> {
             Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port))
         }
         _ => None,
+    }
+}
+
+pub fn decode_mapped_addr(val: &[u8]) -> Option<SocketAddr> {
+    if val.len() < 8 {
+        return None;
+    }
+    let family = val[1];
+    let port = u16::from_be_bytes([val[2], val[3]]);
+    match family {
+        0x01 => Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(val[4], val[5], val[6], val[7])),
+            port,
+        )),
+        0x02 if val.len() >= 20 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&val[4..20]);
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port))
+        }
+        _ => None,
+    }
+}
+
+/// Discover the preferred non-loopback local IPv4 address via OS route lookup (sends zero packets).
+pub fn discover_local_lan_ipv4() -> Option<Ipv4Addr> {
+    for probe in ["198.51.100.1:80", "1.1.1.1:80", "192.0.2.1:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(probe).is_ok() {
+                if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {
+                    let ip = *v4.ip();
+                    if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local() {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Send an RFC 5389 STUN Binding Request to `stun_server` on `socket` and wait up to `timeout`
+/// for a matching `XOR-MAPPED-ADDRESS` (or `MAPPED-ADDRESS`) server-reflexive candidate.
+pub fn query_stun_srflx(
+    socket: &UdpSocket,
+    stun_server: SocketAddr,
+    timeout: Duration,
+) -> Result<SocketAddr, String> {
+    let prev_timeout = socket.read_timeout().ok().flatten();
+    let req = StunMessage::new(STUN_BINDING_REQUEST);
+    let tx_id = req.tx_id;
+    let wire = req
+        .try_encode(None, false)
+        .map_err(|e| format!("STUN encode failed: {}", e))?;
+
+    let deadline = Instant::now() + timeout;
+    let retry_at = Instant::now() + (timeout / 2);
+    let mut retried = false;
+
+    socket
+        .send_to(&wire, stun_server)
+        .map_err(|e| format!("STUN send failed: {}", e))?;
+
+    let mut buf = [0u8; 1500];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = socket.set_read_timeout(prev_timeout);
+            return Err(format!("STUN srflx query to {} timed out", stun_server));
+        }
+        if !retried && now >= retry_at {
+            let _ = socket.send_to(&wire, stun_server);
+            retried = true;
+        }
+        let rem = deadline.saturating_duration_since(now).min(Duration::from_millis(120));
+        let _ = socket.set_read_timeout(Some(rem));
+
+        match socket.recv_from(&mut buf) {
+            Ok((n, src)) => {
+                if src != stun_server {
+                    continue;
+                }
+                if let Some(resp) = StunMessage::parse(&buf[..n]) {
+                    if resp.msg_type == STUN_BINDING_RESPONSE && resp.tx_id == tx_id {
+                        let mapped = resp
+                            .get_attr(ATTR_XOR_MAPPED_ADDRESS)
+                            .and_then(|v| decode_xor_addr(v, &resp.tx_id))
+                            .or_else(|| resp.get_attr(ATTR_MAPPED_ADDRESS).and_then(decode_mapped_addr));
+                        let _ = socket.set_read_timeout(prev_timeout);
+                        return mapped.ok_or_else(|| {
+                            "STUN Binding Response missing XOR-MAPPED-ADDRESS".to_string()
+                        });
+                    }
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => {
+                let _ = socket.set_read_timeout(prev_timeout);
+                return Err(format!("STUN recv error: {}", e));
+            }
+        }
     }
 }
 
@@ -398,9 +549,10 @@ pub fn build_ice_binding_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
 
     #[test]
-    fn stun_ice_request_response_roundtrip_and_hmac_verification() {
+    fn stun_ice_request_response_roundtrip_hmac_and_fingerprint() {
         let (req_bytes, tx_id) = build_ice_binding_request(
             "rufrag",
             "lufrag",
@@ -410,14 +562,23 @@ mod tests {
             42,
             true,
         );
+        assert!(StunMessage::verify_fingerprint(&req_bytes));
         assert!(StunMessage::verify_integrity(&req_bytes, b"supersecretpwd123456"));
         assert!(!StunMessage::verify_integrity(&req_bytes, b"wrongpwd"));
+
+        // Corrupting a byte must invalidate fingerprint
+        let mut bad = req_bytes.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0x01;
+        assert!(!StunMessage::verify_fingerprint(&bad));
+
         let parsed = StunMessage::parse(&req_bytes).unwrap();
         assert_eq!(parsed.tx_id, tx_id);
         assert!(parsed.get_attr(ATTR_USE_CANDIDATE).is_some());
 
         let peer: SocketAddr = "198.51.100.7:54321".parse().unwrap();
         let resp_bytes = build_ice_binding_response(tx_id, peer, "localpwd987654321");
+        assert!(StunMessage::verify_fingerprint(&resp_bytes));
         assert!(StunMessage::verify_integrity(&resp_bytes, b"localpwd987654321"));
         let parsed_resp = StunMessage::parse(&resp_bytes).unwrap();
         let mapped = decode_xor_addr(
@@ -426,6 +587,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mapped, peer);
+    }
+
+    #[test]
+    fn stun_srflx_query_ignores_spoofed_source_and_wrong_tx_id() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let expected_public: SocketAddr = "203.0.113.88:55555".parse().unwrap();
+
+        let srv = thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (n, src) = server.recv_from(&mut buf).unwrap();
+            let req = StunMessage::parse(&buf[..n]).unwrap();
+            assert_eq!(req.msg_type, STUN_BINDING_REQUEST);
+
+            // First send a response with wrong tx_id (must be ignored)
+            let mut wrong = StunMessage::with_tx_id(STUN_BINDING_RESPONSE, [0xAA; 12]);
+            wrong.add_attr(
+                ATTR_XOR_MAPPED_ADDRESS,
+                encode_xor_addr("192.0.2.99:9999".parse().unwrap(), &[0xAA; 12]),
+            );
+            let _ = server.send_to(&wrong.encode(None, false), src);
+
+            // Then send real matching response
+            let mut ok = StunMessage::with_tx_id(STUN_BINDING_RESPONSE, req.tx_id);
+            ok.add_attr(
+                ATTR_XOR_MAPPED_ADDRESS,
+                encode_xor_addr(expected_public, &req.tx_id),
+            );
+            let _ = server.send_to(&ok.encode(None, false), src);
+        });
+
+        let discovered = query_stun_srflx(&client, server_addr, Duration::from_millis(800)).unwrap();
+        assert_eq!(discovered, expected_public);
+        srv.join().unwrap();
     }
 
     #[test]

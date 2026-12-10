@@ -24,22 +24,14 @@ pub struct StereoResampler {
 impl StereoResampler {
     pub fn new(src_sample_rate: u32, dst_sample_rate: u32) -> Self {
         let base_ratio = (src_sample_rate.max(8_000) as f64) / (dst_sample_rate.max(8_000) as f64);
-        let mut history_l = vec![0.0f32; HISTORY_FRAMES];
-        let mut history_r = vec![0.0f32; HISTORY_FRAMES];
-        // Pre-seed SINC_HALF_TAPS zeros for causal filter warm-up.
-        history_l.truncate(SINC_HALF_TAPS);
-        history_r.truncate(SINC_HALF_TAPS);
-        let mut s = Self {
+        Self {
             base_ratio,
             drift_ratio: 1.0,
             history_l: vec![0.0; HISTORY_FRAMES],
             history_r: vec![0.0; HISTORY_FRAMES],
             history_len: SINC_HALF_TAPS,
             read_pos: SINC_HALF_TAPS as f64,
-        };
-        s.history_l[..SINC_HALF_TAPS].fill(0.0);
-        s.history_r[..SINC_HALF_TAPS].fill(0.0);
-        s
+        }
     }
 
     /// Adjust dynamic clock-drift ratio in parts-per-million, clamped safely to ±1500 ppm

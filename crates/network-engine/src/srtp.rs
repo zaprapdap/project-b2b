@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! RFC 3711 SRTP / SRTCP (`AES_CM_128_HMAC_SHA1_80`) encryption, authentication,
 //! key derivation function (KDF), rollover counter (ROC), and 64-packet replay protection.
+//!
+//! Uses reusable OpenSSL `EVP_CIPHER_CTX` handles and caller-provided scratch buffers to
+//! avoid per-packet heap allocations on the real-time audio transport path.
 
-use crate::crypto::{aes_128_ctr, constant_time_eq, hmac_sha1, CryptoError};
+use crate::crypto::{aes_128_ctr, constant_time_eq, hmac_sha1, Aes128CtrCtx, CryptoError};
 
 const SRTP_AUTH_TAG_LEN: usize = 10; // HMAC-SHA1-80
 const SRTCP_INDEX_LEN: usize = 4;
@@ -15,7 +18,12 @@ const LABEL_SRTCP_AUTH: u8 = 0x04;
 const LABEL_SRTCP_SALT: u8 = 0x05;
 
 /// Derive session key material using RFC 3711 §4.3.1 AES-128-CM PRF.
-fn kdf_derive(master_key: &[u8; 16], master_salt: &[u8; 14], label: u8, out_len: usize) -> Result<Vec<u8>, CryptoError> {
+fn kdf_derive(
+    master_key: &[u8; 16],
+    master_salt: &[u8; 14],
+    label: u8,
+    out_len: usize,
+) -> Result<Vec<u8>, CryptoError> {
     let mut x = [0u8; 16];
     x[..14].copy_from_slice(master_salt);
     x[7] ^= label;
@@ -23,15 +31,18 @@ fn kdf_derive(master_key: &[u8; 16], master_salt: &[u8; 14], label: u8, out_len:
     aes_128_ctr(master_key, &x, &zeros)
 }
 
-#[derive(Clone)]
 struct SessionKeys {
-    enc_key: [u8; 16],
+    cipher: Aes128CtrCtx,
     salt: [u8; 14],
     auth_key: [u8; 20],
 }
 
 impl SessionKeys {
-    fn derive(master_key: &[u8; 16], master_salt: &[u8; 14], is_rtcp: bool) -> Result<Self, CryptoError> {
+    fn derive(
+        master_key: &[u8; 16],
+        master_salt: &[u8; 14],
+        is_rtcp: bool,
+    ) -> Result<Self, CryptoError> {
         let (l_enc, l_auth, l_salt) = if is_rtcp {
             (LABEL_SRTCP_ENC, LABEL_SRTCP_AUTH, LABEL_SRTCP_SALT)
         } else {
@@ -46,8 +57,9 @@ impl SessionKeys {
         enc_key.copy_from_slice(&enc);
         salt_arr.copy_from_slice(&salt);
         auth_key.copy_from_slice(&auth);
+        let cipher = Aes128CtrCtx::new(&enc_key)?;
         Ok(Self {
-            enc_key,
+            cipher,
             salt: salt_arr,
             auth_key,
         })
@@ -81,6 +93,7 @@ pub struct SrtpContext {
     srtcp_rx_max: u32,
     srtcp_replay_mask: u64,
     srtcp_rx_init: bool,
+    auth_scratch: Vec<u8>,
 }
 
 impl SrtpContext {
@@ -96,6 +109,7 @@ impl SrtpContext {
             srtcp_rx_max: 0,
             srtcp_replay_mask: 0,
             srtcp_rx_init: false,
+            auth_scratch: Vec::with_capacity(1600),
         })
     }
 
@@ -123,31 +137,65 @@ impl SrtpContext {
     }
 
     /// Estimate RFC 3711 §3.3.1 packet index and ROC for `seq`.
-    fn estimate_index(&self, seq: u16) -> (u32, u64) {
+    /// Rejects underflow when `roc == 0` instead of wrapping to `u32::MAX`.
+    fn estimate_index(&self, seq: u16) -> Result<(u32, u64), CryptoError> {
         if !self.initialized {
-            return (0, seq as u64);
+            return Ok((0, seq as u64));
         }
         let v = if self.s_l < 32_768 {
-            if seq as i32 - self.s_l as i32 > 32_768 {
-                self.roc.wrapping_sub(1)
+            if (seq as i32) - (self.s_l as i32) > 32_768 {
+                if self.roc == 0 {
+                    return Err(CryptoError(
+                        "SRTP sequence wrap underflow rejected at ROC=0".into(),
+                    ));
+                }
+                self.roc - 1
             } else {
                 self.roc
             }
-        } else if (self.s_l as i32) - 32_768 > seq as i32 {
-            self.roc.wrapping_add(1)
+        } else if (self.s_l as i32) - 32_768 > (seq as i32) {
+            self.roc
+                .checked_add(1)
+                .ok_or_else(|| CryptoError("SRTP ROC overflow".into()))?
         } else {
             self.roc
         };
-        (v, ((v as u64) << 16) | (seq as u64))
+        Ok((v, ((v as u64) << 16) | (seq as u64)))
     }
 
-    /// Encrypt and authenticate an outgoing RTP packet -> SRTP packet.
-    pub fn protect_rtp(&mut self, rtp_packet: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    /// Zero-allocation hot-path RTP encryption & authentication into `out`.
+    pub fn protect_rtp_into(
+        &mut self,
+        rtp_packet: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
         let hdr_len = Self::rtp_header_len(rtp_packet)?;
         let seq = u16::from_be_bytes([rtp_packet[2], rtp_packet[3]]);
-        let ssrc = u32::from_be_bytes([rtp_packet[8], rtp_packet[9], rtp_packet[10], rtp_packet[11]]);
+        let ssrc = u32::from_be_bytes([
+            rtp_packet[8],
+            rtp_packet[9],
+            rtp_packet[10],
+            rtp_packet[11],
+        ]);
 
-        let (roc, index) = self.estimate_index(seq);
+        let (roc, index) = self.estimate_index(seq)?;
+        let iv = self.rtp_keys.build_iv(ssrc, index);
+
+        out.clear();
+        let body_len = rtp_packet.len();
+        out.resize(body_len, 0);
+        out[..hdr_len].copy_from_slice(&rtp_packet[..hdr_len]);
+        self.rtp_keys
+            .cipher
+            .crypt_into(&iv, &rtp_packet[hdr_len..], &mut out[hdr_len..body_len])?;
+
+        // HMAC-SHA1 over (SRTP_packet || ROC) using reusable auth_scratch
+        self.auth_scratch.clear();
+        self.auth_scratch.extend_from_slice(&out[..body_len]);
+        self.auth_scratch.extend_from_slice(&roc.to_be_bytes());
+        let tag = hmac_sha1(&self.rtp_keys.auth_key, &self.auth_scratch)?;
+        out.extend_from_slice(&tag[..SRTP_AUTH_TAG_LEN]);
+
         if !self.initialized {
             self.initialized = true;
             self.s_l = seq;
@@ -156,25 +204,22 @@ impl SrtpContext {
             self.roc = roc;
             self.s_l = seq;
         }
+        Ok(())
+    }
 
-        let iv = self.rtp_keys.build_iv(ssrc, index);
-        let enc_payload = aes_128_ctr(&self.rtp_keys.enc_key, &iv, &rtp_packet[hdr_len..])?;
-
+    /// Encrypt and authenticate an outgoing RTP packet -> SRTP packet.
+    pub fn protect_rtp(&mut self, rtp_packet: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let mut out = Vec::with_capacity(rtp_packet.len() + SRTP_AUTH_TAG_LEN);
-        out.extend_from_slice(&rtp_packet[..hdr_len]);
-        out.extend_from_slice(&enc_payload);
-
-        // HMAC-SHA1 over (SRTP_packet || ROC)
-        let mut auth_buf = Vec::with_capacity(out.len() + 4);
-        auth_buf.extend_from_slice(&out);
-        auth_buf.extend_from_slice(&roc.to_be_bytes());
-        let tag = hmac_sha1(&self.rtp_keys.auth_key, &auth_buf);
-        out.extend_from_slice(&tag[..SRTP_AUTH_TAG_LEN]);
+        self.protect_rtp_into(rtp_packet, &mut out)?;
         Ok(out)
     }
 
-    /// Authenticate, check 64-packet replay window, and decrypt an incoming SRTP packet -> RTP packet.
-    pub fn unprotect_rtp(&mut self, srtp_packet: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    /// Zero-allocation hot-path SRTP authentication, replay check, and decryption into `out`.
+    pub fn unprotect_rtp_into(
+        &mut self,
+        srtp_packet: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
         if srtp_packet.len() < 12 + SRTP_AUTH_TAG_LEN {
             return Err(CryptoError("SRTP packet too short".into()));
         }
@@ -185,29 +230,41 @@ impl SrtpContext {
 
         let seq = u16::from_be_bytes([body[2], body[3]]);
         let ssrc = u32::from_be_bytes([body[8], body[9], body[10], body[11]]);
-        let (est_roc, index) = self.estimate_index(seq);
+        let (est_roc, index) = self.estimate_index(seq)?;
 
-        // Replay check BEFORE decrypting (and verified after HMAC)
+        // Replay check BEFORE decrypting (and state mutation only after HMAC verification)
         if self.initialized {
             let max_idx = ((self.roc as u64) << 16) | (self.s_l as u64);
             if index <= max_idx {
                 let delta = max_idx - index;
                 if delta >= 64 || ((self.replay_mask >> delta) & 1) != 0 {
-                    return Err(CryptoError("SRTP replay or overly old packet rejected".into()));
+                    return Err(CryptoError(
+                        "SRTP replay or overly old packet rejected".into(),
+                    ));
                 }
             }
         }
 
-        // Verify HMAC-SHA1-80
-        let mut auth_buf = Vec::with_capacity(body.len() + 4);
-        auth_buf.extend_from_slice(body);
-        auth_buf.extend_from_slice(&est_roc.to_be_bytes());
-        let expected_tag = hmac_sha1(&self.rtp_keys.auth_key, &auth_buf);
+        // Verify HMAC-SHA1-80 using reusable auth_scratch
+        self.auth_scratch.clear();
+        self.auth_scratch.extend_from_slice(body);
+        self.auth_scratch.extend_from_slice(&est_roc.to_be_bytes());
+        let expected_tag = hmac_sha1(&self.rtp_keys.auth_key, &self.auth_scratch)?;
         if !constant_time_eq(recv_tag, &expected_tag[..SRTP_AUTH_TAG_LEN]) {
-            return Err(CryptoError("SRTP authentication tag verification failed".into()));
+            return Err(CryptoError(
+                "SRTP authentication tag verification failed".into(),
+            ));
         }
 
-        // Update replay window & ROC after authentication succeeds
+        let iv = self.rtp_keys.build_iv(ssrc, index);
+        out.clear();
+        out.resize(body_len, 0);
+        out[..hdr_len].copy_from_slice(&body[..hdr_len]);
+        self.rtp_keys
+            .cipher
+            .crypt_into(&iv, &body[hdr_len..], &mut out[hdr_len..body_len])?;
+
+        // Update replay window & ROC only after authentication and decryption succeed
         if !self.initialized {
             self.initialized = true;
             self.roc = est_roc;
@@ -229,13 +286,13 @@ impl SrtpContext {
                 self.replay_mask |= 1u64 << delta;
             }
         }
+        Ok(())
+    }
 
-        let iv = self.rtp_keys.build_iv(ssrc, index);
-        let plain_payload = aes_128_ctr(&self.rtp_keys.enc_key, &iv, &body[hdr_len..])?;
-
-        let mut out = Vec::with_capacity(body.len());
-        out.extend_from_slice(&body[..hdr_len]);
-        out.extend_from_slice(&plain_payload);
+    /// Authenticate, check 64-packet replay window, and decrypt an incoming SRTP packet -> RTP packet.
+    pub fn unprotect_rtp(&mut self, srtp_packet: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let mut out = Vec::with_capacity(srtp_packet.len());
+        self.unprotect_rtp_into(srtp_packet, &mut out)?;
         Ok(out)
     }
 
@@ -244,19 +301,25 @@ impl SrtpContext {
         if rtcp_packet.len() < 8 {
             return Err(CryptoError("RTCP packet shorter than 8 bytes".into()));
         }
-        let ssrc = u32::from_be_bytes([rtcp_packet[4], rtcp_packet[5], rtcp_packet[6], rtcp_packet[7]]);
+        let ssrc = u32::from_be_bytes([
+            rtcp_packet[4],
+            rtcp_packet[5],
+            rtcp_packet[6],
+            rtcp_packet[7],
+        ]);
         let idx = self.srtcp_tx_index & 0x7FFF_FFFF;
         self.srtcp_tx_index = self.srtcp_tx_index.wrapping_add(1) & 0x7FFF_FFFF;
 
         let iv = self.rtcp_keys.build_iv(ssrc, idx as u64);
-        let enc_body = aes_128_ctr(&self.rtcp_keys.enc_key, &iv, &rtcp_packet[8..])?;
+        let mut out = vec![0u8; rtcp_packet.len()];
+        out[..8].copy_from_slice(&rtcp_packet[..8]);
+        self.rtcp_keys
+            .cipher
+            .crypt_into(&iv, &rtcp_packet[8..], &mut out[8..])?;
 
-        let mut out = Vec::with_capacity(rtcp_packet.len() + SRTCP_INDEX_LEN + SRTP_AUTH_TAG_LEN);
-        out.extend_from_slice(&rtcp_packet[..8]);
-        out.extend_from_slice(&enc_body);
         let e_and_idx = 0x8000_0000u32 | idx;
         out.extend_from_slice(&e_and_idx.to_be_bytes());
-        let tag = hmac_sha1(&self.rtcp_keys.auth_key, &out);
+        let tag = hmac_sha1(&self.rtcp_keys.auth_key, &out)?;
         out.extend_from_slice(&tag[..SRTP_AUTH_TAG_LEN]);
         Ok(out)
     }
@@ -270,7 +333,7 @@ impl SrtpContext {
         let auth_portion = &srtcp_packet[..auth_portion_len];
         let recv_tag = &srtcp_packet[auth_portion_len..];
 
-        let expected_tag = hmac_sha1(&self.rtcp_keys.auth_key, auth_portion);
+        let expected_tag = hmac_sha1(&self.rtcp_keys.auth_key, auth_portion)?;
         if !constant_time_eq(recv_tag, &expected_tag[..SRTP_AUTH_TAG_LEN]) {
             return Err(CryptoError("SRTCP authentication tag mismatch".into()));
         }
@@ -307,15 +370,21 @@ impl SrtpContext {
             self.srtcp_replay_mask = 1;
         }
 
-        let mut out = Vec::with_capacity(idx_offset);
-        out.extend_from_slice(&auth_portion[..8]);
+        let mut out = vec![0u8; idx_offset];
+        out[..8].copy_from_slice(&auth_portion[..8]);
         if encrypted {
-            let ssrc = u32::from_be_bytes([auth_portion[4], auth_portion[5], auth_portion[6], auth_portion[7]]);
+            let ssrc = u32::from_be_bytes([
+                auth_portion[4],
+                auth_portion[5],
+                auth_portion[6],
+                auth_portion[7],
+            ]);
             let iv = self.rtcp_keys.build_iv(ssrc, idx as u64);
-            let plain = aes_128_ctr(&self.rtcp_keys.enc_key, &iv, &auth_portion[8..idx_offset])?;
-            out.extend_from_slice(&plain);
+            self.rtcp_keys
+                .cipher
+                .crypt_into(&iv, &auth_portion[8..idx_offset], &mut out[8..idx_offset])?;
         } else {
-            out.extend_from_slice(&auth_portion[8..idx_offset]);
+            out[8..idx_offset].copy_from_slice(&auth_portion[8..idx_offset]);
         }
         Ok(out)
     }
@@ -335,10 +404,12 @@ mod tests {
         let mut rtp = vec![0x80, 111, 0x00, 0x01, 0, 0, 0x03, 0xC0, 0xDE, 0xAD, 0xBE, 0xEF];
         rtp.extend_from_slice(b"opus-frame-bytes-1234567890");
 
-        let protected = tx.protect_rtp(&rtp).unwrap();
+        let mut protected = Vec::with_capacity(128);
+        tx.protect_rtp_into(&rtp, &mut protected).unwrap();
         assert_ne!(&protected[12..rtp.len()], &rtp[12..]); // payload is encrypted
 
-        let decrypted = rx.unprotect_rtp(&protected).unwrap();
+        let mut decrypted = Vec::with_capacity(128);
+        rx.unprotect_rtp_into(&protected, &mut decrypted).unwrap();
         assert_eq!(decrypted, rtp);
 
         // Replay must be rejected
@@ -348,6 +419,33 @@ mod tests {
         let mut tampered = protected.clone();
         tampered[14] ^= 0xFF;
         assert!(rx.unprotect_rtp(&tampered).is_err());
+    }
+
+    #[test]
+    fn srtp_rejects_roc_zero_sequence_wrap_underflow() {
+        let key = [0x55u8; 16];
+        let salt = [0x66u8; 14];
+        let mut tx = SrtpContext::new(&key, &salt).unwrap();
+        let mut rx = SrtpContext::new(&key, &salt).unwrap();
+
+        // First packet at seq=10 initializes ROC=0, s_l=10
+        let rtp1 = vec![
+            0x80, 111, 0x00, 10, 0, 0, 0x03, 0xC0, 0x11, 0x22, 0x33, 0x44, 1, 2, 3, 4,
+        ];
+        let enc1 = tx.protect_rtp(&rtp1).unwrap();
+        rx.unprotect_rtp(&enc1).unwrap();
+
+        // Packet with seq=65530 while ROC=0, s_l=10 would underflow ROC below 0 -> MUST reject!
+        let mut forged = vec![
+            0x80, 111, 0xFF, 0xFA, 0, 0, 0x03, 0xC0, 0x11, 0x22, 0x33, 0x44, 5, 6, 7, 8,
+        ];
+        forged.extend_from_slice(&[0u8; 10]); // dummy tag
+        let err = rx.unprotect_rtp(&forged).unwrap_err();
+        assert!(
+            err.0.contains("ROC=0"),
+            "expected ROC=0 underflow rejection, got: {}",
+            err
+        );
     }
 
     #[test]

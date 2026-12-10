@@ -2,7 +2,8 @@
 //! Transparent lookahead brickwall true-peak limiter for optional Master Bus clip protection.
 //!
 //! Only engages when explicitly enabled by the user (Section 6.2: never apply aggressive
-//! automatic compression without user consent). Operates with zero heap allocations after init.
+//! automatic compression without user consent). Operates with zero heap allocations after init
+//! and sanitizes non-finite input samples so NaN/Inf can never poison the gain envelope.
 
 use b2b_audio_protocol::{db_to_linear, INTERNAL_SAMPLE_RATE};
 
@@ -61,6 +62,60 @@ impl LookaheadLimiter {
         self.last_gr_db = 0.0;
     }
 
+    /// Process a single stereo frame through the lookahead delay & brickwall gain computer.
+    /// Returns `(wet_l, wet_r, applied_gain_reduction_linear)`. Zero heap allocations.
+    #[inline]
+    pub fn process_frame(&mut self, raw_l: f32, raw_r: f32) -> (f32, f32, f32) {
+        let in_l = if raw_l.is_finite() { raw_l } else { 0.0 };
+        let in_r = if raw_r.is_finite() { raw_r } else { 0.0 };
+
+        let peak = in_l.abs().max(in_r.abs());
+        let target_gr = if peak > self.ceiling_lin {
+            self.ceiling_lin / peak
+        } else {
+            1.0
+        };
+
+        if !self.gain_reduction.is_finite() || self.gain_reduction <= 0.0 {
+            self.gain_reduction = 1.0;
+        }
+        if target_gr < self.gain_reduction {
+            self.gain_reduction += self.attack_coeff * (target_gr - self.gain_reduction);
+        } else {
+            self.gain_reduction += self.release_coeff * (target_gr - self.gain_reduction);
+        }
+
+        let out_l = self.delay_l[self.write_idx];
+        let out_r = self.delay_r[self.write_idx];
+        self.delay_l[self.write_idx] = in_l;
+        self.delay_r[self.write_idx] = in_r;
+        self.write_idx = (self.write_idx + 1) % self.delay_frames;
+
+        // Brickwall safety guard guarantees strictly `|sample| <= ceiling_lin` even on step impulses
+        let mut y_l = out_l * self.gain_reduction;
+        let mut y_r = out_r * self.gain_reduction;
+        let post_peak = y_l.abs().max(y_r.abs());
+        if post_peak > self.ceiling_lin {
+            let clamp_ratio = self.ceiling_lin / post_peak;
+            y_l *= clamp_ratio;
+            y_r *= clamp_ratio;
+            // Effective gain applied to `out` is `gain_reduction * clamp_ratio`
+            self.gain_reduction *= clamp_ratio;
+        }
+
+        (y_l, y_r, self.gain_reduction)
+    }
+
+    /// Update the reported gain-reduction meter from a block's minimum linear gain multiplier.
+    #[inline]
+    pub fn record_block_min_gr(&mut self, min_gr: f32) {
+        self.last_gr_db = if !min_gr.is_finite() || min_gr >= 0.9999 {
+            0.0
+        } else {
+            20.0 * min_gr.max(1e-6).log10()
+        };
+    }
+
     /// Process interleaved stereo `f32` audio in-place with zero heap allocations.
     #[inline]
     pub fn process_in_place(&mut self, interleaved: &mut [f32]) {
@@ -68,52 +123,14 @@ impl LookaheadLimiter {
         let mut min_gr = 1.0f32;
 
         for f in 0..frames {
-            let in_l = interleaved[f * 2];
-            let in_r = interleaved[f * 2 + 1];
-
-            // Compute lookahead peak envelope across incoming sample
-            let peak = in_l.abs().max(in_r.abs());
-            let target_gr = if peak > self.ceiling_lin {
-                self.ceiling_lin / peak
-            } else {
-                1.0
-            };
-
-            if target_gr < self.gain_reduction {
-                self.gain_reduction += self.attack_coeff * (target_gr - self.gain_reduction);
-            } else {
-                self.gain_reduction += self.release_coeff * (target_gr - self.gain_reduction);
-            }
-
-            // Read delayed sample and store new lookahead sample
-            let out_l = self.delay_l[self.write_idx];
-            let out_r = self.delay_r[self.write_idx];
-            self.delay_l[self.write_idx] = in_l;
-            self.delay_r[self.write_idx] = in_r;
-            self.write_idx = (self.write_idx + 1) % self.delay_frames;
-
-            // Brickwall safety guard guarantees strictly `|sample| <= ceiling_lin` even on step impulses
-            let mut y_l = out_l * self.gain_reduction;
-            let mut y_r = out_r * self.gain_reduction;
-            let post_peak = y_l.abs().max(y_r.abs());
-            if post_peak > self.ceiling_lin {
-                let clamp_ratio = self.ceiling_lin / post_peak;
-                y_l *= clamp_ratio;
-                y_r *= clamp_ratio;
-                self.gain_reduction = self.gain_reduction.min(clamp_ratio);
-            }
-
-            if self.gain_reduction < min_gr {
-                min_gr = self.gain_reduction;
+            let (y_l, y_r, gr) = self.process_frame(interleaved[f * 2], interleaved[f * 2 + 1]);
+            if gr < min_gr {
+                min_gr = gr;
             }
             interleaved[f * 2] = y_l;
             interleaved[f * 2 + 1] = y_r;
         }
 
-        self.last_gr_db = if min_gr >= 0.9999 {
-            0.0
-        } else {
-            20.0 * min_gr.log10()
-        };
+        self.record_block_min_gr(min_gr);
     }
 }

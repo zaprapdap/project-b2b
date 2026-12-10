@@ -4,7 +4,7 @@
 //! Combines DJ 1 (local host) and DJ 2 (remote peer) — extensible to N channels — into a
 //! single 48 kHz stereo master bus with lock-free atomic controls, zipper-free per-sample
 //! gain smoothing, solo/mute logic, per-channel & master stereo metering, clipping indication,
-//! and an opt-in transparent lookahead brickwall limiter.
+//! and an opt-in shadow-primed transparent lookahead brickwall limiter (clickless toggle).
 
 pub mod limiter;
 
@@ -102,8 +102,6 @@ impl MasterControls {
             gain_lin_bits: AtomicU32::new(1.0f32.to_bits()),
             gain_db_bits: AtomicU32::new(0.0f32.to_bits()),
             muted: AtomicBool::new(false),
-            // Opt-in gentle limiter: disabled by default unless user enables it, OR user toggles
-            // peak protection explicitly in Master Mixer UI.
             limiter_enabled: AtomicBool::new(false),
             limiter_gr_db_bits: AtomicU32::new(0.0f32.to_bits()),
         })
@@ -180,33 +178,64 @@ pub struct MasterMixer {
     smoothed_master_gain: f32,
     smooth_coeff: f32,
     limiter: LookaheadLimiter,
-    prev_limiter_enabled: bool,
+    limiter_wet_mix: f32,
+    limiter_xfade_step: f32,
 }
 
 impl MasterMixer {
     /// Create a Master Mixer initialized for N named DJ channels (default 2: `["dj1", "dj2"]`).
     pub fn new(channel_ids: &[&str]) -> Self {
-        let smooth_coeff = 1.0 - (-1.0 / (0.005 * INTERNAL_SAMPLE_RATE as f32)).exp();
         let channels = channel_ids
             .iter()
-            .map(|&id| {
-                let controls = ChannelControls::new(id, 0.0);
+            .map(|&id| ChannelControls::new(id, 0.0))
+            .collect();
+        Self::with_controls(channels, MasterControls::new())
+    }
+
+    /// Create a Master Mixer bound to pre-existing shared atomic controls (enables lock-free
+    /// UI control binding before and across session lifecycle transitions).
+    pub fn with_controls(
+        channel_controls: Vec<Arc<ChannelControls>>,
+        master_controls: Arc<MasterControls>,
+    ) -> Self {
+        let smooth_coeff = 1.0 - (-1.0 / (0.005 * INTERNAL_SAMPLE_RATE as f32)).exp();
+        let channels = channel_controls
+            .into_iter()
+            .map(|controls| {
+                let initial_lin = if controls.is_muted() {
+                    0.0
+                } else {
+                    controls.gain_linear()
+                };
                 ChannelState {
                     controls,
                     meter: StereoMeter::new(),
-                    smoothed_gain_l: 1.0,
-                    smoothed_gain_r: 1.0,
+                    smoothed_gain_l: initial_lin,
+                    smoothed_gain_r: initial_lin,
                 }
             })
             .collect();
+        let initial_master = if master_controls.is_muted() {
+            0.0
+        } else {
+            master_controls.gain_linear()
+        };
+        let initial_wet = if master_controls.is_limiter_enabled() {
+            1.0
+        } else {
+            0.0
+        };
+        let limiter = LookaheadLimiter::new(-0.3, 2.0, 60.0);
+        let xfade_frames = limiter.lookahead_frames().max(1) as f32;
         Self {
             channels,
-            master_controls: MasterControls::new(),
+            master_controls,
             master_meter: StereoMeter::new(),
-            smoothed_master_gain: 1.0,
+            smoothed_master_gain: initial_master,
             smooth_coeff,
-            limiter: LookaheadLimiter::new(-0.3, 2.0, 60.0),
-            prev_limiter_enabled: false,
+            limiter,
+            limiter_wet_mix: initial_wet,
+            limiter_xfade_step: 1.0 / xfade_frames,
         }
     }
 
@@ -248,7 +277,7 @@ impl MasterMixer {
 
     /// Mix `channel_inputs` (each slice is interleaved stereo `f32` of identical length) into
     /// `master_out` (same length). Runs in unbounded 32-bit float headroom, updates all meters,
-    /// and optionally applies the transparent lookahead brickwall limiter.
+    /// continuously shadow-primes the lookahead limiter, and crossfades clicklessly on toggle.
     ///
     /// Strictly zero heap allocations and zero locks.
     pub fn process_block(&mut self, channel_inputs: &[&[f32]], master_out: &mut [f32]) {
@@ -301,25 +330,62 @@ impl MasterMixer {
         } else {
             self.master_controls.gain_linear()
         };
+        let limiter_on = self.master_controls.is_limiter_enabled();
+        let ceiling = self.limiter.ceiling_linear();
+        let mut min_gr = 1.0f32;
+
         for f in 0..frames {
             self.smoothed_master_gain += smooth * (target_master - self.smoothed_master_gain);
-            master_out[f * 2] *= self.smoothed_master_gain;
-            master_out[f * 2 + 1] *= self.smoothed_master_gain;
+            let dry_l = master_out[f * 2] * self.smoothed_master_gain;
+            let dry_r = master_out[f * 2 + 1] * self.smoothed_master_gain;
+
+            // Continuously shadow-prime the lookahead limiter so toggling ON never emits a silence hole
+            let (wet_l, wet_r, gr) = self.limiter.process_frame(dry_l, dry_r);
+
+            if limiter_on {
+                self.limiter_wet_mix = (self.limiter_wet_mix + self.limiter_xfade_step).min(1.0);
+                if gr < min_gr {
+                    min_gr = gr;
+                }
+            } else {
+                self.limiter_wet_mix = (self.limiter_wet_mix - self.limiter_xfade_step).max(0.0);
+            }
+
+            if self.limiter_wet_mix <= 0.0 {
+                // Limiter OFF: exact 0-latency sample-for-sample dry sum
+                master_out[f * 2] = dry_l;
+                master_out[f * 2 + 1] = dry_r;
+            } else if self.limiter_wet_mix >= 1.0 {
+                master_out[f * 2] = wet_l;
+                master_out[f * 2 + 1] = wet_r;
+            } else {
+                // Clickless 2 ms crossfade; when turning ON, bound dry contribution to ceiling
+                // so hot mixes never exceed ceiling even on sample 0 of the transition.
+                let (blend_dry_l, blend_dry_r) = if limiter_on {
+                    let peak = dry_l.abs().max(dry_r.abs());
+                    if peak > ceiling {
+                        let s = ceiling / peak;
+                        (dry_l * s, dry_r * s)
+                    } else {
+                        (dry_l, dry_r)
+                    }
+                } else {
+                    (dry_l, dry_r)
+                };
+                let w = self.limiter_wet_mix;
+                let d = 1.0 - w;
+                master_out[f * 2] = blend_dry_l * d + wet_l * w;
+                master_out[f * 2 + 1] = blend_dry_r * d + wet_r * w;
+            }
         }
 
-        // Opt-in transparent brickwall lookahead limiter
-        let limiter_on = self.master_controls.is_limiter_enabled();
         if limiter_on {
-            if !self.prev_limiter_enabled {
-                self.limiter.reset();
-            }
-            self.limiter.process_in_place(&mut master_out[..frames * 2]);
+            self.limiter.record_block_min_gr(min_gr);
             self.master_controls
                 .store_limiter_gr_db(self.limiter.gain_reduction_db());
         } else {
             self.master_controls.store_limiter_gr_db(0.0);
         }
-        self.prev_limiter_enabled = limiter_on;
 
         // Post-fader / post-limiter master stereo metering & clip detection
         self.master_meter.process_stereo(&master_out[..frames * 2]);
@@ -353,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn opt_in_limiter_prevents_clipping_while_off_preserves_headroom_and_flags_clip() {
+    fn opt_in_limiter_prevents_clipping_clicklessly_and_handles_nan() {
         let mut mixer = MasterMixer::new_two_dj();
         let dj1 = vec![0.8f32; 2048];
         let dj2 = vec![0.8f32; 2048]; // sum = 1.6 (+4.08 dBFS)
@@ -368,6 +434,12 @@ mod tests {
         mixer.clear_all_clip_indicators();
         mixer.master_controls().set_limiter_enabled(true);
         mixer.process_block(&[&dj1, &dj2], &mut master);
+        // Shadow-primed limiter must NOT output a zero silence hole on sample 0
+        assert!(
+            master[0].abs() > 0.5,
+            "shadow-primed limiter toggle dropped to silence on sample 0: {}",
+            master[0]
+        );
         let max_sample = master.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
         assert!(
             max_sample <= 0.97,
@@ -377,5 +449,24 @@ mod tests {
         let snap = mixer.meter_snapshot();
         assert!(!snap.master.clip_left);
         assert!(snap.limiter_gain_reduction_db < -3.0);
+
+        // Feed NaN/Inf burst -> output and limiter state must stay finite!
+        let bad = vec![f32::NAN; 512];
+        let mut out_bad = vec![0.0f32; 512];
+        mixer.process_block(&[&bad, &bad], &mut out_bad);
+        assert!(out_bad.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn with_controls_binds_shared_atomic_controls() {
+        let c0 = ChannelControls::new("dj1", -6.0206);
+        let c1 = ChannelControls::new("dj2", 0.0);
+        let m = MasterControls::new();
+        let mut mixer = MasterMixer::with_controls(vec![Arc::clone(&c0), Arc::clone(&c1)], Arc::clone(&m));
+        let a = vec![0.6f32; 512];
+        let b = vec![0.2f32; 512];
+        let mut out = vec![0.0f32; 512];
+        mixer.process_block(&[&a, &b], &mut out);
+        assert!((out[500] - 0.5).abs() < 1e-2);
     }
 }

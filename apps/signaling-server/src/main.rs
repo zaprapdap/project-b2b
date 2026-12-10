@@ -31,6 +31,18 @@ fn main() {
             .filter(|s| !s.is_empty())
             .collect();
     }
+    if let Ok(proxies) = env::var("B2B_TRUSTED_PROXIES") {
+        cfg.trusted_proxies = proxies
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Ok(max_c) = env::var("B2B_MAX_CONNECTIONS") {
+        if let Ok(n) = max_c.trim().parse::<usize>() {
+            cfg.max_connections = n.max(1);
+        }
+    }
 
     let server = SignalingServerHandle::start(cfg).expect("failed to start B2B signaling server");
     println!("B2B Connect Signaling Server listening on {}", server.ws_url());

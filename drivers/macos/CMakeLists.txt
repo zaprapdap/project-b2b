@@ -4,6 +4,16 @@ project(B2BMasterDriver LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
+enable_testing()
+
+add_executable(test_macos_shm_contract tests/test_macos_shm_contract.c)
+target_include_directories(test_macos_shm_contract PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../shared")
+target_compile_options(test_macos_shm_contract PRIVATE -Wall -Wextra -O2)
+if(NOT WIN32 AND NOT APPLE)
+    target_link_libraries(test_macos_shm_contract PRIVATE m)
+endif()
+add_test(NAME macos_shm_contract COMMAND test_macos_shm_contract)
+
 if(APPLE)
     # Build Universal Binary (Apple Silicon arm64 + Intel x86_64)
     if(NOT CMAKE_OSX_ARCHITECTURES)

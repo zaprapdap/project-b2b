@@ -37,3 +37,6 @@ recordings/
 Thumbs.db
 .env
 .env.local
+
+# Transient teamwork coordination metadata (never commit)
+.agents/teamwork/

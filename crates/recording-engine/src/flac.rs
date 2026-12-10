@@ -216,8 +216,13 @@ impl LosslessFlacWriter {
 
     pub fn finalize(mut self) -> io::Result<(u64, u64)> {
         if !self.finished && !self.raw.is_null() {
-            unsafe { (self.lib.finish)(self.raw) };
+            let ok = unsafe { (self.lib.finish)(self.raw) };
             self.finished = true;
+            if ok == 0 {
+                return Err(io::Error::other(
+                    "FLAC__stream_encoder_finish failed (disk full or I/O error)",
+                ));
+            }
         }
         let bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
         Ok((self.frames_written, bytes))

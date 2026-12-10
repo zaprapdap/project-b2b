@@ -11,6 +11,7 @@ pub fn run() {
         .manage(engine_state)
         .invoke_handler(tauri::generate_handler![
             commands::get_engine_snapshot,
+            commands::get_signaling_url,
             commands::list_audio_devices,
             commands::run_audio_diagnostics,
             commands::get_dj_compatibility,

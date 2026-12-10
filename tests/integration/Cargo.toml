@@ -12,4 +12,7 @@ b2b-recording-engine = { path = "../../crates/recording-engine" }
 b2b-virtual-audio = { path = "../../crates/virtual-audio" }
 b2b-network-engine = { path = "../../crates/network-engine" }
 b2b-signaling-server = { path = "../../apps/signaling-server" }
+b2b-audio-mixer = { path = "../../crates/audio-mixer" }
+b2b-audio-playback = { path = "../../crates/audio-playback" }
+b2b-telemetry = { path = "../../crates/telemetry" }
 b2b-node = { path = "../../apps/b2b-node" }

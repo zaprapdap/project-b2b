@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Adaptive RFC 3550 sequence-reordering jitter buffer for Opus RTP frames.
 //!
-//! Supports out-of-order packet reassembly, wrap-around `u16` sequence numbers,
-//! in-band FEC lookahead recovery, Opus PLC triggers on missing packets,
-//! adaptive target depth under jitter/loss, and full health telemetry.
+//! Supports out-of-order packet reassembly, monotonic extended `u16` sequence numbers across
+//! arbitrary wraparounds, in-band FEC lookahead recovery, Opus PLC triggers on missing packets,
+//! adaptive target depth under jitter/loss, clean post-dropout re-priming, and full health telemetry.
 
 use b2b_audio_protocol::{AudioBufferHealth, AudioProfileConfig};
 use std::collections::BTreeMap;
@@ -47,8 +47,7 @@ pub struct AdaptiveJitterBuffer {
     primed: bool,
     consecutive_misses: u32,
     queue: BTreeMap<i64, BufferedPacket>,
-    seq_base: Option<u16>,
-    extended_cycle: i64,
+    highest_ext_seq: Option<i64>,
     health: AudioBufferHealth,
 }
 
@@ -66,8 +65,7 @@ impl AdaptiveJitterBuffer {
             primed: false,
             consecutive_misses: 0,
             queue: BTreeMap::new(),
-            seq_base: None,
-            extended_cycle: 0,
+            highest_ext_seq: None,
             health: AudioBufferHealth {
                 target_depth_ms: cfg.jitter_target_ms as f32,
                 ..AudioBufferHealth::default()
@@ -85,20 +83,27 @@ impl AdaptiveJitterBuffer {
         self.health.target_depth_ms = self.target_depth_ms;
     }
 
+    /// Record the active clock-drift compensation rate (ppm) into health telemetry.
+    pub fn set_drift_compensation_ppm(&mut self, ppm: f32) {
+        self.health.drift_compensation_ppm = if ppm.is_finite() { ppm } else { 0.0 };
+    }
+
+    /// True monotonic RFC 3550 16-bit sequence extension across arbitrary 65,536 wraps.
     fn extend_seq(&mut self, seq: u16) -> i64 {
-        match self.seq_base {
+        match self.highest_ext_seq {
             None => {
-                self.seq_base = Some(seq);
-                seq as i64
+                let ext = seq as i64;
+                self.highest_ext_seq = Some(ext);
+                ext
             }
-            Some(base) => {
-                let delta = seq_diff(seq, base) as i64;
-                if delta > 16_384 {
-                    self.extended_cycle += 65_536;
-                    self.seq_base = Some(seq);
+            Some(hi) => {
+                let hi_u16 = (hi & 0xFFFF) as u16;
+                let delta = seq_diff(seq, hi_u16) as i64;
+                let ext = hi + delta;
+                if ext > hi {
+                    self.highest_ext_seq = Some(ext);
                 }
-                let ref_seq = self.seq_base.unwrap();
-                self.extended_cycle + (ref_seq as i64) + seq_diff(seq, ref_seq) as i64
+                ext
             }
         }
     }
@@ -168,6 +173,7 @@ impl AdaptiveJitterBuffer {
                 return JitterPop::Buffering;
             }
             self.primed = true;
+            self.consecutive_misses = 0;
             if let Some((_, first)) = self.queue.iter().next() {
                 self.next_play_seq = Some(first.seq);
             }
@@ -217,10 +223,13 @@ impl AdaptiveJitterBuffer {
         }
 
         if self.consecutive_misses >= 10 {
-            // Prolonged dropout: re-prime buffer once packets resume
+            // Prolonged dropout: cleanly reset playout state so resuming packets re-prime cleanly
             self.primed = false;
             self.next_play_seq = None;
+            self.consecutive_misses = 0;
+            self.highest_ext_seq = None;
             self.queue.clear();
+            self.health.current_depth_ms = 0.0;
             self.health.dropout_events += 1;
         }
 
@@ -241,8 +250,7 @@ impl AdaptiveJitterBuffer {
         self.next_play_seq = None;
         self.primed = false;
         self.consecutive_misses = 0;
-        self.seq_base = None;
-        self.extended_cycle = 0;
+        self.highest_ext_seq = None;
         self.health.current_depth_ms = 0.0;
     }
 }
@@ -255,7 +263,6 @@ mod tests {
     #[test]
     fn reorders_out_of_order_packets_and_recovers_loss_via_fec_and_plc() {
         let mut jb = AdaptiveJitterBuffer::new(AudioQualityProfile::Performance.config());
-        // Target is 40ms = 2 packets of 20ms. Push seq 101 before 100!
         jb.push(101, 960, vec![2], 20_000);
         assert_eq!(jb.pop_next(), JitterPop::Buffering);
         jb.push(100, 0, vec![1], 25_000);
@@ -275,16 +282,38 @@ mod tests {
     }
 
     #[test]
-    fn handles_u16_sequence_wraparound() {
+    fn handles_continuous_multi_hour_u16_wraparound_and_dropout_recovery() {
         let mut jb = AdaptiveJitterBuffer::new(AudioQualityProfile::Performance.config());
-        jb.push(65534, 0, vec![10], 0);
-        jb.push(65535, 960, vec![11], 20_000);
-        jb.push(0, 1920, vec![12], 40_000);
-        jb.push(1, 2880, vec![13], 60_000);
+        // Walk across > 70,000 packets (past 16384, 32768, 65535 -> 0 -> 4464) verifying exact order
+        for i in 0u32..70_000 {
+            let seq = (i & 0xFFFF) as u16;
+            let tag = (i & 0xFF) as u8;
+            jb.push(seq, i.wrapping_mul(960), vec![tag], (i as u64) * 20_000);
+            if i >= 2 {
+                let expected_idx = i - 2;
+                let expected_tag = (expected_idx & 0xFF) as u8;
+                assert_eq!(
+                    jb.pop_next(),
+                    JitterPop::Packet(vec![expected_tag]),
+                    "ordering broke at packet {}",
+                    i
+                );
+            }
+        }
 
-        assert_eq!(jb.pop_next(), JitterPop::Packet(vec![10]));
-        assert_eq!(jb.pop_next(), JitterPop::Packet(vec![11]));
-        assert_eq!(jb.pop_next(), JitterPop::Packet(vec![12]));
-        assert_eq!(jb.pop_next(), JitterPop::Packet(vec![13]));
+        // Trigger prolonged dropout (12 consecutive misses) -> must reset cleanly and recover
+        for _ in 0..12 {
+            let _ = jb.pop_next();
+        }
+        assert!(jb.health().dropout_events >= 1);
+
+        // Resume at a brand new sequence number after reconnect
+        let target = ((jb.health().target_depth_ms / 20.0).ceil() as usize).max(2);
+        for k in 0..(target + 2) {
+            jb.push(500u16.wrapping_add(k as u16), (k as u32) * 960, vec![k as u8], (k as u64) * 20_000);
+        }
+        assert_eq!(jb.pop_next(), JitterPop::Packet(vec![0]));
+        jb.set_drift_compensation_ppm(12.5);
+        assert!((jb.health().drift_compensation_ppm - 12.5).abs() < 1e-4);
     }
 }

@@ -20,6 +20,7 @@ serde_json = "1"
 b2b-audio-protocol = { path = "../../../protocols/audio-protocol" }
 b2b-session-protocol = { path = "../../../protocols/session-protocol" }
 b2b-sync-protocol = { path = "../../../protocols/sync-protocol" }
+b2b-audio-engine = { path = "../../../crates/audio-engine" }
 b2b-audio-capture = { path = "../../../crates/audio-capture" }
 b2b-audio-playback = { path = "../../../crates/audio-playback" }
 b2b-audio-mixer = { path = "../../../crates/audio-mixer" }

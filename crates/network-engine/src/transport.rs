@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Real WebRTC-compatible encrypted peer media & control transport over UDP/TURN.
+//! Real WebRTC-compatible encrypted peer media & control transport over UDP/STUN/TURN.
 //!
 //! Performs RFC 7983 demultiplexing on a single UDP socket:
-//! - `0..=3`: STUN / ICE connectivity checks & TURN Data Indications
-//! - `20..=63`: DTLS 1.2 handshake & encrypted control/sync sideband datagrams
+//! - `0..=3`: STUN / ICE connectivity checks & TURN Data Indications (source-verified)
+//! - `20..=63`: DTLS 1.2 handshake (MTU 1200, timeout retransmit) & encrypted control/sync datagrams
 //! - `128..=191`: RFC 3711 SRTP (Opus audio) & SRTCP (Sender/Receiver telemetry reports)
 
 use crate::crypto::{random_bytes, random_hex, DtlsRole, DtlsSession, DtlsStepStatus};
@@ -14,15 +14,27 @@ use crate::rtp_rtcp::{
 use crate::sdp::{DtlsSetup, SessionDescription};
 use crate::srtp::SrtpContext;
 use crate::stun_ice::{
-    build_ice_binding_request, build_ice_binding_response, CandidateType, IceCandidate,
-    StunMessage, STUN_BINDING_REQUEST, STUN_BINDING_RESPONSE,
+    build_ice_binding_request, build_ice_binding_response, discover_local_lan_ipv4,
+    query_stun_srflx, CandidateType, IceCandidate, StunMessage, ATTR_FINGERPRINT,
+    ATTR_USERNAME, ATTR_USE_CANDIDATE, STUN_BINDING_REQUEST, STUN_BINDING_RESPONSE,
 };
 use crate::turn::TurnAllocation;
 use b2b_audio_protocol::AudioQualityProfile;
 use std::collections::VecDeque;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
+
+const RX_LIVENESS_TIMEOUT: Duration = Duration::from_secs(5);
+const TURN_PERMISSION_REFRESH_INTERVAL: Duration = Duration::from_secs(240);
+
+/// ICE STUN/TURN server descriptor passed into [`PeerTransport::gather_ice_servers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IceServerEndpoint {
+    pub urls: Vec<String>,
+    pub username: Option<String>,
+    pub credential: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionType {
@@ -39,6 +51,15 @@ impl ConnectionType {
             Self::DirectHost => "direct_host",
             Self::DirectServerReflexive => "direct_srflx",
             Self::TurnRelay => "turn_relay",
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::Disconnected => 0,
+            Self::TurnRelay => 1,
+            Self::DirectServerReflexive => 2,
+            Self::DirectHost => 3,
         }
     }
 }
@@ -182,7 +203,67 @@ impl AdaptiveBitrateController {
     }
 }
 
-/// Real encrypted UDP/TURN WebRTC peer connection supporting ICE, DTLS 1.2 + `use_srtp`,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IceUriScheme {
+    Stun,
+    TurnUdp,
+}
+
+fn parse_ice_uri(uri: &str, prefer_ipv4: bool) -> Result<(IceUriScheme, SocketAddr), String> {
+    let trimmed = uri.trim();
+    let (scheme, rest, default_port) = if let Some(r) = trimmed.strip_prefix("stun:") {
+        (IceUriScheme::Stun, r, 3478u16)
+    } else if trimmed.starts_with("stuns:") {
+        return Err(format!("TLS STUN URI '{}' is unsupported on UDP transport", trimmed));
+    } else if let Some(r) = trimmed.strip_prefix("turn:") {
+        (IceUriScheme::TurnUdp, r, 3478u16)
+    } else if let Some(_r) = trimmed.strip_prefix("turns:") {
+        return Err(format!("TLS TURN URI '{}' requires TCP/TLS relay (skipped on UDP)", trimmed));
+    } else {
+        return Err(format!("unrecognized ICE URI '{}'", trimmed));
+    };
+
+    let (host_port, query) = match rest.split_once('?') {
+        Some((hp, q)) => (hp, Some(q)),
+        None => (rest, None),
+    };
+    if let Some(q) = query {
+        for kv in q.split('&') {
+            if let Some(proto) = kv.strip_prefix("transport=") {
+                if !proto.eq_ignore_ascii_case("udp") {
+                    return Err(format!("skipping non-UDP TURN URI '{}'", trimmed));
+                }
+            }
+        }
+    }
+
+    let resolve_target = if host_port.starts_with('[') {
+        if host_port.contains("]:") {
+            host_port.to_string()
+        } else {
+            format!("{}:{}", host_port, default_port)
+        }
+    } else if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{}:{}", host_port, default_port)
+    };
+
+    let addrs: Vec<SocketAddr> = resolve_target
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve ICE server '{}': {}", resolve_target, e))?
+        .collect();
+    let chosen = if prefer_ipv4 {
+        addrs.iter().copied().find(|a| a.is_ipv4()).or_else(|| addrs.first().copied())
+    } else {
+        addrs.first().copied()
+    };
+    chosen
+        .map(|a| (scheme, a))
+        .ok_or_else(|| format!("no socket address resolved for '{}'", resolve_target))
+}
+
+/// Real encrypted UDP/STUN/TURN WebRTC peer connection supporting ICE, DTLS 1.2 + `use_srtp`,
 /// SRTP Opus media, SRTCP telemetry, DTLS control/sync datagrams, and ICE restart.
 pub struct PeerTransport {
     socket: UdpSocket,
@@ -202,7 +283,10 @@ pub struct PeerTransport {
     remote_candidates: Vec<IceCandidate>,
     selected_remote_addr: Option<SocketAddr>,
     via_turn: bool,
+    forced_turn_only: bool,
+    srflx_addr: Option<SocketAddr>,
     turn_allocation: Option<TurnAllocation>,
+    pending_ice_tx_ids: VecDeque<[u8; 12]>,
 
     state: TransportState,
     ice_nominated: bool,
@@ -232,6 +316,10 @@ pub struct PeerTransport {
     impairment: NetworkImpairment,
     tx_raw_counter: u64,
     delayed_tx: VecDeque<(Instant, SocketAddr, Vec<u8>)>,
+
+    rtp_tx_scratch: Vec<u8>,
+    srtp_tx_scratch: Vec<u8>,
+    rtp_rx_scratch: Vec<u8>,
 }
 
 impl PeerTransport {
@@ -283,7 +371,10 @@ impl PeerTransport {
             remote_candidates: Vec::new(),
             selected_remote_addr: None,
             via_turn: false,
+            forced_turn_only: false,
+            srflx_addr: None,
             turn_allocation: None,
+            pending_ice_tx_ids: VecDeque::with_capacity(64),
             state: TransportState::New,
             ice_nominated: false,
             dtls_verified: false,
@@ -313,6 +404,9 @@ impl PeerTransport {
             impairment: NetworkImpairment::default(),
             tx_raw_counter: 0,
             delayed_tx: VecDeque::new(),
+            rtp_tx_scratch: Vec::with_capacity(1500),
+            srtp_tx_scratch: Vec::with_capacity(1600),
+            rtp_rx_scratch: Vec::with_capacity(1600),
         })
     }
 
@@ -330,6 +424,69 @@ impl PeerTransport {
 
     pub fn set_impairment(&mut self, imp: NetworkImpairment) {
         self.impairment = imp;
+    }
+
+    /// Update quality profile and adaptive bitrate target range dynamically.
+    pub fn set_quality_profile(&mut self, profile: AudioQualityProfile) {
+        self.profile = profile;
+        self.bitrate_ctrl = AdaptiveBitrateController::new(profile);
+        self.metrics.current_bitrate_bps = profile.config().target_bitrate_bps;
+    }
+
+    /// Gather STUN server-reflexive (`srflx`) and TURN `relay` candidates from signaling-provided
+    /// ICE servers. Fails soft with bounded timeouts so offline/LAN sessions continue uninterrupted.
+    /// Returns diagnostic warnings for any unreachable servers.
+    pub fn gather_ice_servers(&mut self, servers: &[IceServerEndpoint]) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if servers.is_empty() {
+            return warnings;
+        }
+        let prefer_ipv4 = self.local_addr.is_ipv4();
+        if let Err(e) = self.socket.set_nonblocking(false) {
+            warnings.push(format!("failed to switch UDP socket blocking for ICE gather: {}", e));
+            return warnings;
+        }
+
+        for srv in servers {
+            for uri in &srv.urls {
+                let parsed = match parse_ice_uri(uri, prefer_ipv4) {
+                    Ok(v) => v,
+                    Err(w) => {
+                        warnings.push(w);
+                        continue;
+                    }
+                };
+                match parsed {
+                    (IceUriScheme::Stun, addr) => {
+                        if self.srflx_addr.is_some() {
+                            continue;
+                        }
+                        match query_stun_srflx(&self.socket, addr, Duration::from_millis(450)) {
+                            Ok(mapped) => {
+                                self.srflx_addr = Some(mapped);
+                            }
+                            Err(e) => warnings.push(format!("STUN gather {} failed: {}", uri, e)),
+                        }
+                    }
+                    (IceUriScheme::TurnUdp, addr) => {
+                        if self.turn_allocation.is_some() {
+                            continue;
+                        }
+                        let user = srv.username.as_deref().unwrap_or("");
+                        let pass = srv.credential.as_deref().unwrap_or("");
+                        match TurnAllocation::allocate(&self.socket, addr, user, pass) {
+                            Ok(alloc) => {
+                                self.turn_allocation = Some(alloc);
+                            }
+                            Err(e) => warnings.push(format!("TURN gather {} failed: {}", uri, e)),
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = self.socket.set_nonblocking(true);
+        warnings
     }
 
     /// Allocate a TURN relay candidate on `turn_server` for symmetric-NAT fallback.
@@ -352,20 +509,47 @@ impl PeerTransport {
     }
 
     /// Generate local SDP Offer or Answer carrying ICE credentials, SHA-256 DTLS fingerprint,
-    /// Opus stereo fmtp, and gathered host / TURN relay candidates.
+    /// Opus stereo fmtp, and gathered host / STUN srflx / TURN relay candidates.
     pub fn create_local_sdp(&self) -> SessionDescription {
         let mut candidates = Vec::new();
-        let advertise_addr = if self.local_addr.ip().is_unspecified() {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.local_addr.port())
+        let port = self.local_addr.port();
+        let primary_host = if self.local_addr.ip().is_unspecified() {
+            if let Some(lan_ip) = discover_local_lan_ipv4() {
+                let lan_addr = SocketAddr::new(IpAddr::V4(lan_ip), port);
+                candidates.push(IceCandidate::new(CandidateType::Host, lan_addr, None));
+                // Include loopback fallback at slightly lower priority for local dual-instance tests
+                let mut lo = IceCandidate::new(
+                    CandidateType::Host,
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                    None,
+                );
+                lo.priority = lo.priority.saturating_sub(1);
+                candidates.push(lo);
+                lan_addr
+            } else {
+                let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+                candidates.push(IceCandidate::new(CandidateType::Host, lo, None));
+                lo
+            }
         } else {
+            candidates.push(IceCandidate::new(CandidateType::Host, self.local_addr, None));
             self.local_addr
         };
-        candidates.push(IceCandidate::new(CandidateType::Host, advertise_addr, None));
+
+        if let Some(srflx) = self.srflx_addr {
+            if !candidates.iter().any(|c| c.addr == srflx) {
+                candidates.push(IceCandidate::new(
+                    CandidateType::Srflx,
+                    srflx,
+                    Some(primary_host),
+                ));
+            }
+        }
         if let Some(ref turn) = self.turn_allocation {
             candidates.push(IceCandidate::new(
                 CandidateType::Relay,
                 turn.relayed_addr,
-                Some(advertise_addr),
+                Some(primary_host),
             ));
         }
         SessionDescription {
@@ -390,7 +574,7 @@ impl PeerTransport {
         self.remote_candidates
             .sort_by(|a, b| b.priority.cmp(&a.priority));
 
-        if let Some(ref turn) = self.turn_allocation {
+        if let Some(ref mut turn) = self.turn_allocation {
             for c in &self.remote_candidates {
                 let _ = turn.create_permission(&self.socket, c.addr);
             }
@@ -404,7 +588,7 @@ impl PeerTransport {
 
     /// Add a trickled remote ICE candidate dynamically.
     pub fn add_remote_candidate(&mut self, candidate: IceCandidate) {
-        if let Some(ref turn) = self.turn_allocation {
+        if let Some(ref mut turn) = self.turn_allocation {
             let _ = turn.create_permission(&self.socket, candidate.addr);
         }
         if !self.remote_candidates.iter().any(|c| c.addr == candidate.addr) {
@@ -422,6 +606,8 @@ impl PeerTransport {
         self.ice_nominated = false;
         self.selected_remote_addr = None;
         self.via_turn = false;
+        self.forced_turn_only = false;
+        self.pending_ice_tx_ids.clear();
         self.metrics.ice_restarts += 1;
         self.transition_state(TransportState::Reconnecting);
         Ok(self.create_local_sdp())
@@ -430,7 +616,9 @@ impl PeerTransport {
     /// Force failover onto the allocated TURN relay path if direct UDP connectivity stalls.
     pub fn force_turn_fallback(&mut self) -> Result<(), TransportError> {
         if self.turn_allocation.is_none() {
-            return Err(TransportError("no TURN allocation available for fallback".into()));
+            return Err(TransportError(
+                "no TURN allocation available for fallback".into(),
+            ));
         }
         if let Some(relay_cand) = self
             .remote_candidates
@@ -439,64 +627,98 @@ impl PeerTransport {
             .or_else(|| self.remote_candidates.first())
             .cloned()
         {
+            self.forced_turn_only = true;
             self.selected_remote_addr = Some(relay_cand.addr);
             self.via_turn = true;
             self.metrics.connection_type = ConnectionType::TurnRelay;
-            if let Some(ref turn) = self.turn_allocation {
+            if let Some(ref mut turn) = self.turn_allocation {
                 let _ = turn.create_permission(&self.socket, relay_cand.addr);
             }
             self.send_ice_checks();
             Ok(())
         } else {
-            Err(TransportError("no remote candidates available for TURN fallback".into()))
+            Err(TransportError(
+                "no remote candidates available for TURN fallback".into(),
+            ))
         }
     }
 
     /// Encrypt and transmit one Opus audio frame as SRTP over the established peer connection.
-    pub fn send_opus_frame(&mut self, opus_payload: &[u8], samples_per_channel: u32) -> Result<(), TransportError> {
-        if self.state != TransportState::Connected {
+    pub fn send_opus_frame(
+        &mut self,
+        opus_payload: &[u8],
+        samples_per_channel: u32,
+    ) -> Result<(), TransportError> {
+        if self.state != TransportState::Connected || !self.dtls_verified {
             return Err(TransportError("transport not connected".into()));
         }
         let remote = self
             .selected_remote_addr
             .ok_or_else(|| TransportError("no nominated remote address".into()))?;
-        let srtp = self
-            .srtp_tx
-            .as_mut()
-            .ok_or_else(|| TransportError("SRTP context not initialized".into()))?;
 
-        let rtp = RtpPacket::new_opus(self.tx_seq, self.tx_rtp_ts, self.local_ssrc, opus_payload.to_vec());
+        // Build RTP packet into preallocated rtp_tx_scratch (zero per-frame heap alloc)
+        self.rtp_tx_scratch.clear();
+        self.rtp_tx_scratch.push(0x80); // V=2
+        self.rtp_tx_scratch.push(111); // PT=111 Opus
+        self.rtp_tx_scratch.extend_from_slice(&self.tx_seq.to_be_bytes());
+        self.rtp_tx_scratch
+            .extend_from_slice(&self.tx_rtp_ts.to_be_bytes());
+        self.rtp_tx_scratch
+            .extend_from_slice(&self.local_ssrc.to_be_bytes());
+        self.rtp_tx_scratch.extend_from_slice(opus_payload);
+
         self.tx_seq = self.tx_seq.wrapping_add(1);
         self.tx_rtp_ts = self.tx_rtp_ts.wrapping_add(samples_per_channel);
         self.tx_octets = self.tx_octets.wrapping_add(opus_payload.len() as u32);
 
-        let protected = srtp
-            .protect_rtp(&rtp.encode())
+        let srtp = self
+            .srtp_tx
+            .as_mut()
+            .ok_or_else(|| TransportError("SRTP context not initialized".into()))?;
+        srtp.protect_rtp_into(&self.rtp_tx_scratch, &mut self.srtp_tx_scratch)
             .map_err(|e| TransportError(e.to_string()))?;
 
-        self.send_wire(remote, &protected)?;
+        let wire_len = self.srtp_tx_scratch.len();
+        let via_turn = self.via_turn;
+        if !via_turn && self.impairment.delay_ms == 0 {
+            self.tx_raw_counter += 1;
+            let dropped = self.impairment.blackhole
+                || (self.impairment.drop_every_n > 0
+                    && (self.tx_raw_counter % self.impairment.drop_every_n) == 0);
+            if !dropped {
+                self.socket
+                    .send_to(&self.srtp_tx_scratch, remote)
+                    .map_err(|e| TransportError(format!("UDP send_to failed: {}", e)))?;
+            }
+        } else {
+            let payload_copy = self.srtp_tx_scratch.clone();
+            self.send_wire_via(remote, &payload_copy, via_turn)?;
+        }
         self.metrics.packets_sent += 1;
-        self.metrics.bytes_sent += protected.len() as u64;
+        self.metrics.bytes_sent += wire_len as u64;
         Ok(())
     }
 
     /// Encrypt and transmit a sideband control or synchronization datagram over DTLS.
     pub fn send_control_message(&mut self, payload: &[u8]) -> Result<(), TransportError> {
-        if self.state != TransportState::Connected {
+        if self.state != TransportState::Connected || !self.dtls_verified || self.dtls.is_aborted() {
             return Err(TransportError("transport not connected".into()));
         }
         let remote = self
             .selected_remote_addr
             .ok_or_else(|| TransportError("no nominated remote address".into()))?;
-        let dgram = self
+        let dgrams = self
             .dtls
             .encrypt_control_datagram(payload)
             .map_err(|e| TransportError(e.to_string()))?;
-        self.send_wire(remote, &dgram)?;
+        let via_turn = self.via_turn;
+        for d in dgrams {
+            self.send_wire_via(remote, &d, via_turn)?;
+        }
         Ok(())
     }
 
-    /// Poll socket, advance ICE/DTLS/RTCP timers, decrypt incoming SRTP/DTLS packets,
+    /// Poll socket, advance ICE/DTLS/RTCP/TURN timers, decrypt incoming SRTP/DTLS packets,
     /// and queue [`TransportEvent`]s. Call periodically (~1–5 ms) on the network thread.
     pub fn poll(&mut self) -> Result<(), TransportError> {
         let now = Instant::now();
@@ -520,23 +742,51 @@ impl PeerTransport {
             self.send_ice_checks();
         }
 
-        // Drive DTLS handshake retransmit / initial flight once ICE is nominated
-        if self.state == TransportState::DtlsHandshaking && self.is_offerer {
-            if now.duration_since(self.last_ice_check_at) >= Duration::from_millis(100) {
-                self.advance_dtls(None)?;
-                self.last_ice_check_at = now;
+        // Drive DTLS handshake retransmit timer for BOTH offerer and answerer (H4)
+        if self.state == TransportState::DtlsHandshaking && !self.dtls.is_aborted() {
+            match self.dtls.poll_timeout() {
+                Ok(retransmits) => {
+                    if let Some(remote) = self.selected_remote_addr {
+                        let via_turn = self.via_turn;
+                        for pkt in retransmits {
+                            let _ = self.send_wire_via(remote, &pkt, via_turn);
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.dtls.abort();
+                    self.transition_state(TransportState::Failed);
+                    return Err(TransportError(e.to_string()));
+                }
             }
         }
 
-        // Send periodic RTCP SR/RR every 250 ms while connected
-        if self.state == TransportState::Connected
-            && now.duration_since(self.last_rtcp_sent_at) >= Duration::from_millis(250)
-        {
-            self.send_rtcp_report()?;
-            self.last_rtcp_sent_at = now;
+        // Maintain TURN permissions (every 4m) and allocation lifetime (at 75% of lifetime)
+        if let Some(ref mut turn) = self.turn_allocation {
+            if now.duration_since(turn.last_permission_refresh_at) >= TURN_PERMISSION_REFRESH_INTERVAL
+            {
+                let _ = turn.refresh_permissions(&self.socket);
+            }
+            let refresh_interval =
+                Duration::from_secs(((turn.lifetime_secs as u64) * 3 / 4).max(60));
+            if now.duration_since(turn.last_refresh_at) >= refresh_interval {
+                let _ = turn.send_refresh(&self.socket, turn.lifetime_secs.max(600));
+            }
         }
 
-        // Drain incoming UDP datagrams
+        // Connected-state RTCP heartbeat (250 ms) & authenticated RX liveness timeout (5 s)
+        if self.state == TransportState::Connected {
+            if now.duration_since(self.last_rtcp_sent_at) >= Duration::from_millis(250) {
+                self.send_rtcp_report()?;
+                self.last_rtcp_sent_at = now;
+            }
+            if now.duration_since(self.last_rx_packet_at) >= RX_LIVENESS_TIMEOUT {
+                self.transition_state(TransportState::Reconnecting);
+                self.send_ice_checks();
+            }
+        }
+
+        // Drain incoming UDP datagrams (resilient to Windows WSAECONNRESET / ICMP Port Unreachable)
         let mut buf = [0u8; 4096];
         loop {
             match self.socket.recv_from(&mut buf) {
@@ -545,6 +795,14 @@ impl PeerTransport {
                 }
                 Ok(_) => break,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
                 Err(e) => return Err(TransportError(format!("UDP recv error: {}", e))),
             }
         }
@@ -560,11 +818,19 @@ impl PeerTransport {
         if self.state != new_state {
             self.state = new_state;
             self.metrics.state = new_state;
+            if new_state == TransportState::Connected {
+                self.last_rx_packet_at = Instant::now();
+            }
             self.events.push_back(TransportEvent::StateChanged(new_state));
         }
     }
 
-    fn send_wire(&mut self, remote: SocketAddr, payload: &[u8]) -> Result<(), TransportError> {
+    fn send_wire_via(
+        &mut self,
+        remote: SocketAddr,
+        payload: &[u8],
+        use_turn: bool,
+    ) -> Result<(), TransportError> {
         self.tx_raw_counter += 1;
         if self.impairment.blackhole {
             return Ok(());
@@ -575,7 +841,7 @@ impl PeerTransport {
             return Ok(());
         }
 
-        let (dest, wire) = if self.via_turn {
+        let (dest, wire) = if use_turn {
             if let Some(ref turn) = self.turn_allocation {
                 (
                     turn.server_addr,
@@ -589,8 +855,11 @@ impl PeerTransport {
         };
 
         if self.impairment.delay_ms > 0 {
-            self.delayed_tx
-                .push_back((Instant::now() + Duration::from_millis(self.impairment.delay_ms), dest, wire));
+            self.delayed_tx.push_back((
+                Instant::now() + Duration::from_millis(self.impairment.delay_ms),
+                dest,
+                wire,
+            ));
             return Ok(());
         }
 
@@ -598,6 +867,13 @@ impl PeerTransport {
             .send_to(&wire, dest)
             .map_err(|e| TransportError(format!("UDP send_to failed: {}", e)))?;
         Ok(())
+    }
+
+    fn record_pending_ice_tx(&mut self, tx_id: [u8; 12]) {
+        if self.pending_ice_tx_ids.len() >= 64 {
+            self.pending_ice_tx_ids.pop_front();
+        }
+        self.pending_ice_tx_ids.push_back(tx_id);
     }
 
     fn send_ice_checks(&mut self) {
@@ -613,7 +889,7 @@ impl PeerTransport {
             .collect();
 
         for (addr, typ) in targets {
-            let (pkt, _) = build_ice_binding_request(
+            let (pkt, tx_id) = build_ice_binding_request(
                 &remote_ufrag,
                 &self.local_ufrag,
                 &remote_pwd,
@@ -622,23 +898,30 @@ impl PeerTransport {
                 self.tie_breaker,
                 true,
             );
-            let use_turn = self.via_turn || (typ == CandidateType::Relay && self.turn_allocation.is_some());
-            if use_turn {
-                let prev = self.via_turn;
-                self.via_turn = true;
-                let _ = self.send_wire(addr, &pkt);
-                self.via_turn = prev;
-            } else {
-                let _ = self.send_wire(addr, &pkt);
-            }
+            self.record_pending_ice_tx(tx_id);
+            let use_turn = self.forced_turn_only
+                || self.via_turn
+                || (typ == CandidateType::Relay && self.turn_allocation.is_some());
+            let _ = self.send_wire_via(addr, &pkt, use_turn);
         }
         self.last_ice_check_at = Instant::now();
     }
 
     fn handle_raw_datagram(&mut self, raw: &[u8], src: SocketAddr) -> Result<(), TransportError> {
-        // Unwrap TURN Data Indication if coming from our TURN server
-        if let Some((inner_peer, inner_data)) = TurnAllocation::unwrap_data_indication(raw) {
-            return self.handle_demuxed_packet(&inner_data, inner_peer, true);
+        // Strictly verify packet came from our allocated TURN server before processing TURN control/Data Indications (H4)
+        let from_our_turn = self
+            .turn_allocation
+            .as_ref()
+            .is_some_and(|t| t.server_addr == src);
+        if from_our_turn {
+            if let Some(ref mut turn) = self.turn_allocation {
+                if turn.handle_server_control_packet(raw, src, &self.socket) {
+                    return Ok(());
+                }
+            }
+            if let Some((inner_peer, inner_data)) = TurnAllocation::unwrap_data_indication(raw) {
+                return self.handle_demuxed_packet(&inner_data, inner_peer, true);
+            }
         }
         self.handle_demuxed_packet(raw, src, false)
     }
@@ -653,7 +936,6 @@ impl PeerTransport {
         if pkt.is_empty() {
             return Ok(());
         }
-        self.last_rx_packet_at = Instant::now();
         let first = pkt[0];
 
         match first {
@@ -661,30 +943,53 @@ impl PeerTransport {
             0..=3 => self.handle_stun_packet(pkt, src, from_turn),
             // DTLS (RFC 7983: 20..=63)
             20..=63 => {
+                // C6: strictly drop pre-ICE or wrong-peer DTLS packets before ICE nomination!
+                if !self.ice_nominated
+                    || self.selected_remote_addr != Some(src)
+                    || self.via_turn != from_turn
+                {
+                    return Ok(());
+                }
+                if self.dtls.is_aborted() || self.state == TransportState::Failed {
+                    return Ok(());
+                }
+
                 if !self.dtls.is_complete() {
-                    if self.selected_remote_addr.is_none() {
-                        self.selected_remote_addr = Some(src);
-                        self.via_turn = from_turn;
-                    }
                     self.advance_dtls(Some(pkt))
-                } else {
-                    let (maybe_plain, reply) = self
-                        .dtls
-                        .decrypt_control_datagram(pkt)
-                        .map_err(|e| TransportError(e.to_string()))?;
-                    if !reply.is_empty() {
-                        if let Some(remote) = self.selected_remote_addr {
-                            let _ = self.send_wire(remote, &reply);
+                } else if self.dtls_verified && self.state == TransportState::Connected {
+                    match self.dtls.decrypt_control_datagram(pkt) {
+                        Ok((maybe_plain, replies)) => {
+                            if let Some(remote) = self.selected_remote_addr {
+                                let via_turn = self.via_turn;
+                                for reply in replies {
+                                    let _ = self.send_wire_via(remote, &reply, via_turn);
+                                }
+                            }
+                            if let Some(plain) = maybe_plain {
+                                self.last_rx_packet_at = Instant::now();
+                                self.events.push_back(TransportEvent::ControlMessage(plain));
+                            }
+                            Ok(())
+                        }
+                        Err(_) => {
+                            // Drop corrupt/spoofed DTLS datagram without tearing down poll()
+                            Ok(())
                         }
                     }
-                    if let Some(plain) = maybe_plain {
-                        self.events.push_back(TransportEvent::ControlMessage(plain));
-                    }
+                } else {
                     Ok(())
                 }
             }
             // SRTP / SRTCP (RFC 7983: 128..=191)
-            128..=191 => self.handle_srtp_or_srtcp(pkt),
+            128..=191 => {
+                if !self.dtls_verified || self.dtls.is_aborted() {
+                    return Ok(());
+                }
+                if self.selected_remote_addr != Some(src) {
+                    return Ok(());
+                }
+                self.handle_srtp_or_srtcp(pkt)
+            }
             _ => Ok(()),
         }
     }
@@ -698,19 +1003,41 @@ impl PeerTransport {
         let Some(msg) = StunMessage::parse(pkt) else {
             return Ok(());
         };
+        if msg.get_attr(ATTR_FINGERPRINT).is_some() && !StunMessage::verify_fingerprint(pkt) {
+            return Ok(());
+        }
+
         match msg.msg_type {
             STUN_BINDING_REQUEST => {
                 if !StunMessage::verify_integrity(pkt, self.local_pwd.as_bytes()) {
                     return Ok(());
                 }
-                let resp = build_ice_binding_response(msg.tx_id, src, &self.local_pwd);
-                if from_turn {
-                    self.via_turn = true;
+                // Validate ICE USERNAME matches "<local_ufrag>:<remote_ufrag>"
+                let Some(uname_raw) = msg.get_attr(ATTR_USERNAME) else {
+                    return Ok(());
+                };
+                let Ok(uname) = std::str::from_utf8(uname_raw) else {
+                    return Ok(());
+                };
+                if let Some(ref rsdp) = self.remote_sdp {
+                    let expected = format!("{}:{}", self.local_ufrag, rsdp.ice_ufrag);
+                    if uname != expected {
+                        return Ok(());
+                    }
+                } else if !uname.starts_with(&format!("{}:", self.local_ufrag)) {
+                    return Ok(());
                 }
-                let _ = self.send_wire(src, &resp);
-                self.nominate_peer(src, from_turn)?;
+
+                self.last_rx_packet_at = Instant::now();
+                let resp = build_ice_binding_response(msg.tx_id, src, &self.local_pwd);
+                let _ = self.send_wire_via(src, &resp, from_turn);
+                let peer_nominated = msg.get_attr(ATTR_USE_CANDIDATE).is_some();
+                self.nominate_peer(src, from_turn, peer_nominated)?;
             }
             STUN_BINDING_RESPONSE => {
+                if !self.pending_ice_tx_ids.contains(&msg.tx_id) {
+                    return Ok(());
+                }
                 let remote_pwd = match self.remote_sdp {
                     Some(ref sdp) => sdp.ice_pwd.as_bytes().to_vec(),
                     None => return Ok(()),
@@ -718,21 +1045,16 @@ impl PeerTransport {
                 if !StunMessage::verify_integrity(pkt, &remote_pwd) {
                     return Ok(());
                 }
-                self.nominate_peer(src, from_turn)?;
+                self.last_rx_packet_at = Instant::now();
+                self.nominate_peer(src, from_turn, true)?;
             }
             _ => {}
         }
         Ok(())
     }
 
-    fn nominate_peer(&mut self, src: SocketAddr, from_turn: bool) -> Result<(), TransportError> {
-        if self.ice_nominated && self.selected_remote_addr == Some(src) {
-            return Ok(());
-        }
-        self.selected_remote_addr = Some(src);
-        self.via_turn = from_turn;
-        self.ice_nominated = true;
-        self.metrics.connection_type = if from_turn {
+    fn classify_connection_type(&self, src: SocketAddr, from_turn: bool) -> ConnectionType {
+        if from_turn {
             ConnectionType::TurnRelay
         } else if self
             .remote_candidates
@@ -742,7 +1064,39 @@ impl PeerTransport {
             ConnectionType::DirectServerReflexive
         } else {
             ConnectionType::DirectHost
-        };
+        }
+    }
+
+    fn nominate_peer(
+        &mut self,
+        src: SocketAddr,
+        from_turn: bool,
+        allow_nominate: bool,
+    ) -> Result<(), TransportError> {
+        let candidate_conn_type = self.classify_connection_type(src, from_turn);
+        if self.forced_turn_only && !from_turn {
+            return Ok(());
+        }
+        if self.ice_nominated {
+            if self.selected_remote_addr == Some(src) && self.via_turn == from_turn {
+                if self.state == TransportState::Reconnecting && self.dtls_verified {
+                    self.transition_state(TransportState::Connected);
+                }
+                return Ok(());
+            }
+            // Only upgrade to a strictly higher-priority path (e.g. TurnRelay -> DirectHost)
+            if candidate_conn_type.rank() <= self.metrics.connection_type.rank() {
+                return Ok(());
+            }
+        } else if !allow_nominate && !self.is_offerer {
+            // Controlled peer waits for controlling peer's USE-CANDIDATE or our own successful response
+            return Ok(());
+        }
+
+        self.selected_remote_addr = Some(src);
+        self.via_turn = from_turn;
+        self.ice_nominated = true;
+        self.metrics.connection_type = candidate_conn_type;
 
         if self.dtls_verified && self.srtp_tx.is_some() {
             // ICE restart completed while existing DTLS-SRTP keys stay valid!
@@ -758,39 +1112,62 @@ impl PeerTransport {
     }
 
     fn advance_dtls(&mut self, incoming: Option<&[u8]>) -> Result<(), TransportError> {
-        let status = self
-            .dtls
-            .step(incoming)
-            .map_err(|e| TransportError(e.to_string()))?;
+        let status = match self.dtls.step(incoming) {
+            Ok(s) => s,
+            Err(_) if incoming.is_some() => {
+                // Drop malformed/unauthentic DTLS handshake datagrams without fatally breaking handshake
+                return Ok(());
+            }
+            Err(e) => {
+                self.dtls.abort();
+                self.transition_state(TransportState::Failed);
+                return Err(TransportError(e.to_string()));
+            }
+        };
 
-        let (done, out_bytes) = match status {
+        if incoming.is_some() {
+            self.last_rx_packet_at = Instant::now();
+        }
+
+        let (done, out_dgrams) = match status {
             DtlsStepStatus::InProgress(b) => (false, b),
             DtlsStepStatus::Complete(b) => (true, b),
         };
 
-        if !out_bytes.is_empty() {
-            if let Some(remote) = self.selected_remote_addr {
-                let _ = self.send_wire(remote, &out_bytes);
+        if let Some(remote) = self.selected_remote_addr {
+            let via_turn = self.via_turn;
+            for dgram in out_dgrams {
+                let _ = self.send_wire_via(remote, &dgram, via_turn);
             }
         }
 
         if done && !self.dtls_verified {
-            let expected_fp = self
+            let Some(expected_fp) = self
                 .remote_sdp
                 .as_ref()
-                .map(|s| s.fingerprint_sha256.as_str())
-                .ok_or_else(|| TransportError("missing remote SDP for DTLS verification".into()))?;
-            self.dtls
-                .verify_peer_fingerprint(expected_fp)
-                .map_err(|e| {
-                    self.transition_state(TransportState::Failed);
-                    TransportError(e.to_string())
-                })?;
+                .map(|s| s.fingerprint_sha256.clone())
+            else {
+                self.dtls.abort();
+                self.transition_state(TransportState::Failed);
+                return Err(TransportError(
+                    "missing remote SDP for DTLS verification".into(),
+                ));
+            };
+            if let Err(e) = self.dtls.verify_peer_fingerprint(&expected_fp) {
+                // C6: permanently abort DTLS session & clear SRTP keys on MITM mismatch!
+                self.dtls.abort();
+                self.srtp_tx = None;
+                self.srtp_rx = None;
+                self.dtls_verified = false;
+                self.transition_state(TransportState::Failed);
+                return Err(TransportError(e.to_string()));
+            }
 
-            let keys = self
-                .dtls
-                .export_srtp_keys()
-                .map_err(|e| TransportError(e.to_string()))?;
+            let keys = self.dtls.export_srtp_keys().map_err(|e| {
+                self.dtls.abort();
+                self.transition_state(TransportState::Failed);
+                TransportError(e.to_string())
+            })?;
             self.srtp_tx = Some(
                 SrtpContext::new(&keys.local_master_key, &keys.local_master_salt)
                     .map_err(|e| TransportError(e.to_string()))?,
@@ -811,6 +1188,7 @@ impl PeerTransport {
         };
         if is_rtcp_packet(pkt) {
             if let Ok(plain_rtcp) = srtp_rx.unprotect_rtcp(pkt) {
+                self.last_rx_packet_at = Instant::now();
                 if let Some(sr) = RtcpSenderReport::parse(&plain_rtcp) {
                     self.last_remote_sr_lsr = ntp_compact_32(sr.ntp_sec, sr.ntp_frac);
                     self.last_remote_sr_received_at = Some(Instant::now());
@@ -841,12 +1219,16 @@ impl PeerTransport {
             return Ok(());
         }
 
-        let Ok(plain_rtp) = srtp_rx.unprotect_rtp(pkt) else {
+        if srtp_rx
+            .unprotect_rtp_into(pkt, &mut self.rtp_rx_scratch)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let Some(rtp) = RtpPacket::parse(&self.rtp_rx_scratch) else {
             return Ok(());
         };
-        let Some(rtp) = RtpPacket::parse(&plain_rtp) else {
-            return Ok(());
-        };
+        self.last_rx_packet_at = Instant::now();
 
         let arrival_us = self.started_at.elapsed().as_micros() as u64;
         self.rx_packets += 1;
@@ -941,7 +1323,8 @@ impl PeerTransport {
         let srtcp = srtp_tx
             .protect_rtcp(&sr.encode())
             .map_err(|e| TransportError(e.to_string()))?;
-        let _ = self.send_wire(remote, &srtcp);
+        let via_turn = self.via_turn;
+        let _ = self.send_wire_via(remote, &srtcp, via_turn);
         Ok(())
     }
 }
@@ -999,7 +1382,9 @@ mod tests {
             dj2.poll().unwrap();
             while let Some(ev) = dj2.next_event() {
                 match ev {
-                    TransportEvent::OpusMedia { payload, .. } if payload == b"dj1-opus-frame-01" => {
+                    TransportEvent::OpusMedia { payload, .. }
+                        if payload == b"dj1-opus-frame-01" =>
+                    {
                         dj2_got_media = true;
                     }
                     TransportEvent::ControlMessage(m) if m == b"sync:bpm=126.5" => {
@@ -1027,7 +1412,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_mismatched_dtls_fingerprint_mitm_attack() {
+    fn rejects_mismatched_dtls_fingerprint_mitm_and_blocks_post_mitm_control() {
         let mut dj1 = PeerTransport::new(
             "127.0.0.1:0".parse().unwrap(),
             true,
@@ -1058,5 +1443,146 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(failed, "forged SDP fingerprint MUST fail DTLS verification");
+        assert_eq!(dj1.state(), TransportState::Failed);
+
+        // Even if the MITM peer finishes DTLS on its side and sends a control message,
+        // dj1 MUST NOT decrypt or surface ControlMessage! (C6)
+        for _ in 0..10 {
+            let _ = dj2.poll();
+            if dj2.state() == TransportState::Connected {
+                let _ = dj2.send_control_message(b"mitm-injected-sync");
+            }
+            let _ = dj1.poll();
+            while let Some(ev) = dj1.next_event() {
+                assert!(
+                    !matches!(ev, TransportEvent::ControlMessage(_)),
+                    "post-MITM control datagram MUST NEVER be accepted!"
+                );
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn ignores_pre_ice_dtls_packets_and_spoofed_turn_data_indications() {
+        let mut victim = PeerTransport::new(
+            "127.0.0.1:0".parse().unwrap(),
+            false,
+            AudioQualityProfile::Performance,
+        )
+        .unwrap();
+        let victim_addr = victim.local_addr();
+
+        // Attacker sends a fake DTLS ClientHello before ICE nomination
+        let attacker = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fake_dtls = [22u8, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+        attacker.send_to(&fake_dtls, victim_addr).unwrap();
+        // Attacker also sends a spoofed TURN Data Indication wrapping a DTLS packet
+        let mut fake_ind = StunMessage::new(crate::turn::TURN_DATA_INDICATION);
+        let tx = fake_ind.tx_id;
+        fake_ind.add_attr(
+            crate::turn::ATTR_XOR_PEER_ADDRESS,
+            crate::stun_ice::encode_xor_addr("198.51.100.1:1234".parse().unwrap(), &tx),
+        );
+        fake_ind.add_attr(crate::turn::ATTR_DATA, fake_dtls.to_vec());
+        attacker
+            .send_to(&fake_ind.encode(None, false), victim_addr)
+            .unwrap();
+
+        thread::sleep(Duration::from_millis(10));
+        victim.poll().unwrap();
+        assert_eq!(victim.state(), TransportState::New);
+        assert!(victim.selected_remote_addr.is_none());
+    }
+
+    #[test]
+    fn dtls_handshake_recovers_from_dropped_flight_via_timeout_retransmit() {
+        let mut dj1 = PeerTransport::new(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            AudioQualityProfile::Performance,
+        )
+        .unwrap();
+        let mut dj2 = PeerTransport::new(
+            "127.0.0.1:0".parse().unwrap(),
+            false,
+            AudioQualityProfile::Performance,
+        )
+        .unwrap();
+
+        let sdp1 = dj1.create_local_sdp();
+        let sdp2 = dj2.create_local_sdp();
+        dj1.set_remote_sdp(sdp2).unwrap();
+        dj2.set_remote_sdp(sdp1).unwrap();
+
+        // Drop every 3rd packet from server (answerer) during DTLS handshake so OpenSSL timer must retransmit!
+        dj2.set_impairment(NetworkImpairment {
+            drop_every_n: 3,
+            blackhole: false,
+            delay_ms: 0,
+        });
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(4) {
+            dj1.poll().unwrap();
+            dj2.poll().unwrap();
+            if dj1.state() == TransportState::Connected && dj2.state() == TransportState::Connected
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(
+            dj1.state(),
+            TransportState::Connected,
+            "DTLS offerer failed to recover dropped answerer flight"
+        );
+        assert_eq!(
+            dj2.state(),
+            TransportState::Connected,
+            "DTLS answerer failed to complete handshake"
+        );
+    }
+
+    #[test]
+    fn gather_ice_servers_populates_srflx_and_wildcard_bind_advertises_host() {
+        let stun_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let stun_addr = stun_sock.local_addr().unwrap();
+        let expected_srflx: SocketAddr = "203.0.113.10:40000".parse().unwrap();
+        let srv = thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            if let Ok((n, src)) = stun_sock.recv_from(&mut buf) {
+                if let Some(req) = StunMessage::parse(&buf[..n]) {
+                    let mut resp = StunMessage::with_tx_id(STUN_BINDING_RESPONSE, req.tx_id);
+                    resp.add_attr(
+                        crate::stun_ice::ATTR_XOR_MAPPED_ADDRESS,
+                        crate::stun_ice::encode_xor_addr(expected_srflx, &req.tx_id),
+                    );
+                    let _ = stun_sock.send_to(&resp.encode(None, false), src);
+                }
+            }
+        });
+
+        let mut peer = PeerTransport::new(
+            "0.0.0.0:0".parse().unwrap(),
+            true,
+            AudioQualityProfile::Performance,
+        )
+        .unwrap();
+        let warnings = peer.gather_ice_servers(&[IceServerEndpoint {
+            urls: vec![format!("stun:{}", stun_addr)],
+            username: None,
+            credential: None,
+        }]);
+        assert!(warnings.is_empty(), "unexpected warnings: {:?}", warnings);
+
+        let sdp = peer.create_local_sdp();
+        assert!(sdp.candidates.iter().any(|c| c.typ == CandidateType::Host));
+        assert!(sdp
+            .candidates
+            .iter()
+            .any(|c| c.typ == CandidateType::Srflx && c.addr == expected_srflx));
+        srv.join().unwrap();
     }
 }

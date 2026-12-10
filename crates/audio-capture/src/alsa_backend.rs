@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Real Linux ALSA (`libasound.so.2`) device enumeration and capture stream backend.
+//!
+//! Uses non-blocking `snd_pcm_wait` polling (so `stop()` never hangs) and automatic
+//! format/channel fallback (`FLOAT_LE` -> `S16_LE`, stereo -> mono).
 
 use crate::{AudioInputDevice, CaptureError, CaptureSource, CaptureSourceKind};
 use b2b_audio_protocol::INTERNAL_SAMPLE_RATE;
@@ -8,6 +11,8 @@ use std::ptr;
 use std::sync::OnceLock;
 
 const SND_PCM_STREAM_CAPTURE: c_int = 1;
+const SND_PCM_NONBLOCK: c_int = 1;
+const SND_PCM_FORMAT_S16_LE: c_int = 2;
 const SND_PCM_FORMAT_FLOAT_LE: c_int = 14;
 const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
 
@@ -37,6 +42,7 @@ type FnPcmSetParams = unsafe extern "C" fn(
     soft_resample: c_int,
     latency: c_uint,
 ) -> c_int;
+type FnPcmWait = unsafe extern "C" fn(pcm: *mut SndPcm, timeout_ms: c_int) -> c_int;
 type FnPcmReadi =
     unsafe extern "C" fn(pcm: *mut SndPcm, buffer: *mut c_void, size: c_ulong) -> isize;
 type FnPcmRecover = unsafe extern "C" fn(pcm: *mut SndPcm, err: c_int, silent: c_int) -> c_int;
@@ -55,6 +61,7 @@ struct AlsaLib {
     pcm_open: FnPcmOpen,
     pcm_close: FnPcmClose,
     pcm_set_params: FnPcmSetParams,
+    pcm_wait: FnPcmWait,
     pcm_readi: FnPcmReadi,
     pcm_recover: FnPcmRecover,
 }
@@ -97,6 +104,7 @@ fn load_alsa() -> Option<&'static AlsaLib> {
                 pcm_open: sym!("snd_pcm_open", FnPcmOpen),
                 pcm_close: sym!("snd_pcm_close", FnPcmClose),
                 pcm_set_params: sym!("snd_pcm_set_params", FnPcmSetParams),
+                pcm_wait: sym!("snd_pcm_wait", FnPcmWait),
                 pcm_readi: sym!("snd_pcm_readi", FnPcmReadi),
                 pcm_recover: sym!("snd_pcm_recover", FnPcmRecover),
             })
@@ -187,6 +195,8 @@ pub struct AlsaCaptureSource {
     pcm: *mut SndPcm,
     sample_rate: u32,
     channels: usize,
+    use_s16: bool,
+    s16_scratch: Vec<i16>,
     device_name: String,
 }
 
@@ -194,50 +204,91 @@ unsafe impl Send for AlsaCaptureSource {}
 
 impl AlsaCaptureSource {
     pub fn open(device_name: &str, sample_rate: u32, channels: usize) -> Result<Self, CaptureError> {
-        let lib = load_alsa().ok_or_else(|| CaptureError::BackendUnavailable("libasound.so.2".into()))?;
-        let cname = CString::new(device_name)
-            .map_err(|_| CaptureError::DeviceNotFound(device_name.to_string()))?;
+        let lib = load_alsa()
+            .ok_or_else(|| CaptureError::BackendUnavailable("libasound.so.2".into()))?;
+        let target = if device_name.trim().is_empty() {
+            "default"
+        } else {
+            device_name
+        };
+        let cname = CString::new(target)
+            .map_err(|_| CaptureError::DeviceNotFound(target.to_string()))?;
         let mut pcm: *mut SndPcm = ptr::null_mut();
-        let rc = unsafe { (lib.pcm_open)(&mut pcm, cname.as_ptr(), SND_PCM_STREAM_CAPTURE, 0) };
+        let rc = unsafe {
+            (lib.pcm_open)(
+                &mut pcm,
+                cname.as_ptr(),
+                SND_PCM_STREAM_CAPTURE,
+                SND_PCM_NONBLOCK,
+            )
+        };
         if rc < 0 || pcm.is_null() {
             if rc == -16 {
-                // -EBUSY
                 return Err(CaptureError::ExclusiveAccessConflict {
-                    device: device_name.to_string(),
+                    device: target.to_string(),
                     hint: "ALSA device is busy (EBUSY)".into(),
+                });
+            }
+            if rc == -13 {
+                return Err(CaptureError::PermissionDenied {
+                    platform_hint: "ALSA permission denied (add user to 'audio' group)".into(),
                 });
             }
             return Err(CaptureError::DeviceNotFound(format!(
                 "{} (ALSA rc={})",
-                device_name, rc
+                target, rc
             )));
         }
+
         let latency_us = 20_000;
-        let rc = unsafe {
-            (lib.pcm_set_params)(
-                pcm,
-                SND_PCM_FORMAT_FLOAT_LE,
-                SND_PCM_ACCESS_RW_INTERLEAVED,
-                channels as c_uint,
-                sample_rate as c_uint,
-                1,
-                latency_us,
-            )
-        };
-        if rc < 0 {
+        let ch_req = channels.clamp(1, 8) as c_uint;
+        let attempts: [(c_int, c_uint, bool); 4] = [
+            (SND_PCM_FORMAT_FLOAT_LE, ch_req, false),
+            (SND_PCM_FORMAT_S16_LE, ch_req, true),
+            (SND_PCM_FORMAT_FLOAT_LE, 1, false),
+            (SND_PCM_FORMAT_S16_LE, 1, true),
+        ];
+
+        let mut chosen = None;
+        for (fmt, ch, is_s16) in attempts {
+            let set_rc = unsafe {
+                (lib.pcm_set_params)(
+                    pcm,
+                    fmt,
+                    SND_PCM_ACCESS_RW_INTERLEAVED,
+                    ch,
+                    sample_rate as c_uint,
+                    1,
+                    latency_us,
+                )
+            };
+            if set_rc >= 0 {
+                chosen = Some((ch as usize, is_s16));
+                break;
+            }
+        }
+
+        let Some((actual_ch, use_s16)) = chosen else {
             unsafe { (lib.pcm_close)(pcm) };
             return Err(CaptureError::SampleRateUnsupported {
-                device: device_name.to_string(),
+                device: target.to_string(),
                 requested: sample_rate,
                 supported: vec![44_100, 48_000],
             });
-        }
+        };
+
         Ok(Self {
             lib,
             pcm,
             sample_rate,
-            channels,
-            device_name: device_name.to_string(),
+            channels: actual_ch,
+            use_s16,
+            s16_scratch: if use_s16 {
+                vec![0i16; 1024 * actual_ch]
+            } else {
+                Vec::new()
+            },
+            device_name: target.to_string(),
         })
     }
 }
@@ -250,8 +301,51 @@ impl CaptureSource for AlsaCaptureSource {
         self.channels
     }
     fn read_interleaved(&mut self, dst: &mut [f32]) -> Result<usize, CaptureError> {
-        let frames = (dst.len() / self.channels) as c_ulong;
-        let n = unsafe { (self.lib.pcm_readi)(self.pcm, dst.as_mut_ptr() as *mut c_void, frames) };
+        let frames = dst.len() / self.channels;
+        if frames == 0 {
+            return Ok(0);
+        }
+        let wait_rc = unsafe { (self.lib.pcm_wait)(self.pcm, 25) };
+        if wait_rc == 0 {
+            return Ok(0); // timed out cleanly so caller checks stop_flag
+        }
+        if wait_rc < 0 {
+            let rec = unsafe { (self.lib.pcm_recover)(self.pcm, wait_rc, 1) };
+            if rec < 0 {
+                return Err(CaptureError::DeviceDisconnected(self.device_name.clone()));
+            }
+            return Ok(0);
+        }
+
+        let n = if self.use_s16 {
+            let needed = frames * self.channels;
+            if self.s16_scratch.len() < needed {
+                self.s16_scratch.resize(needed, 0);
+            }
+            let r = unsafe {
+                (self.lib.pcm_readi)(
+                    self.pcm,
+                    self.s16_scratch.as_mut_ptr() as *mut c_void,
+                    frames as c_ulong,
+                )
+            };
+            if r > 0 {
+                let samples = (r as usize) * self.channels;
+                for i in 0..samples {
+                    dst[i] = (self.s16_scratch[i] as f32) / 32768.0;
+                }
+            }
+            r
+        } else {
+            unsafe {
+                (self.lib.pcm_readi)(self.pcm, dst.as_mut_ptr() as *mut c_void, frames as c_ulong)
+            }
+        };
+
+        if n == -11 {
+            // -EAGAIN on non-blocking PCM
+            return Ok(0);
+        }
         if n < 0 {
             let rec = unsafe { (self.lib.pcm_recover)(self.pcm, n as c_int, 1) };
             if rec < 0 {

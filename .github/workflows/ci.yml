@@ -5,37 +5,83 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  core-workspace:
-    name: Core Audio, Network, Mixer & Sync (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+  linux-full:
+    name: Linux Core Workspace & Tauri 2 Desktop (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            apps/desktop/src-tauri/target
+          key: linux-cargo-${{ hashFiles('Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml') }}
+          restore-keys: linux-cargo-
 
-      - name: Install Linux audio & crypto libraries
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libopus-dev libflac-dev libssl-dev libasound2-dev pkg-config
+      - name: Install Linux audio, crypto, and Tauri system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            jq libopus-dev libflac-dev libssl-dev libasound2-dev pkg-config \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
 
-      - name: Install macOS audio & crypto libraries
-        if: runner.os == 'macOS'
-        run: brew install opus flac openssl@3
+      - name: Validate JSON manifests, SBOM, and shell scripts
+        run: |
+          jq empty \
+            SBOM.spdx.json \
+            apps/desktop/package.json \
+            apps/desktop/tsconfig.json \
+            apps/desktop/src-tauri/tauri.conf.json \
+            apps/desktop/src-tauri/capabilities/default.json
+          bash -n drivers/macos/scripts/*.sh scripts/verify_all.sh
 
-      - name: Setup MSVC environment on Windows
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
+      - name: Build & test core Rust workspace
+        run: cargo test --workspace
+
+      - name: Type-check & build React frontend
+        working-directory: apps/desktop
+        run: npm install && npm run build
+
+      - name: Check Tauri 2 Rust backend compilation
+        working-directory: apps/desktop/src-tauri
+        run: cargo check
+
+  windows-full:
+    name: Windows Core Workspace, Bridge & Tauri 2 Desktop (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            apps/desktop/src-tauri/target
+          key: windows-cargo-${{ hashFiles('Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml') }}
+          restore-keys: windows-cargo-
 
       - name: Install Windows OpenSSL, Opus, and libFLAC
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           function Find-OpenSslRoot {
@@ -79,85 +125,10 @@ jobs:
 
       - name: Build & test core Rust workspace
         run: cargo test --workspace
-        env:
-          OPENSSL_DIR: ${{ runner.os == 'macOS' && '/opt/homebrew/opt/openssl@3' || env.OPENSSL_DIR }}
-          DYLD_FALLBACK_LIBRARY_PATH: ${{ runner.os == 'macOS' && '/opt/homebrew/lib:/usr/local/lib' || '' }}
 
-  macos-virtual-driver:
-    name: Build macOS B2BMaster.driver (Universal arm64 + x86_64)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Configure and build Core Audio HAL AudioServerPlugIn
-        run: |
-          cmake -S drivers/macos -B drivers/macos/build
-          cmake --build drivers/macos/build --config Release
-          ls -la drivers/macos/build/B2BMaster.driver
-
-  desktop-frontend-and-tauri:
-    name: Desktop Tauri 2 + React TypeScript Check (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Install Linux Tauri system deps
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libopus-dev libflac-dev
-
-      - name: Install macOS crypto/audio deps
-        if: runner.os == 'macOS'
-        run: brew install opus flac openssl@3
-
-      - name: Setup MSVC on Windows
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-
-      - name: Setup Windows OpenSSL
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          function Find-OpenSslRoot {
-            $candidates = @(
-              "C:\Program Files\OpenSSL-Win64",
-              "C:\Program Files\OpenSSL",
-              "C:\OpenSSL-Win64",
-              "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
-            )
-            foreach ($dir in $candidates) {
-              if ((Test-Path "$dir\include\openssl\ssl.h") -and (
-                  (Test-Path "$dir\lib\VC\x64\MD\libssl.lib") -or
-                  (Test-Path "$dir\lib\libssl.lib")
-              )) {
-                return $dir
-              }
-            }
-            return $null
-          }
-
-          $opensslRoot = Find-OpenSslRoot
-          if (-not $opensslRoot) {
-            choco install openssl --force --no-progress -y
-            $opensslRoot = Find-OpenSslRoot
-          }
-          if (-not $opensslRoot) {
-            vcpkg install openssl:x64-windows
-            $opensslRoot = Find-OpenSslRoot
-          }
-          if (-not $opensslRoot) {
-            throw "Failed to locate OpenSSL headers and MSVC libssl.lib on Windows"
-          }
-          Write-Host "Using OpenSSL root: $opensslRoot"
-          echo "OPENSSL_DIR=$opensslRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
-          echo "$opensslRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-          echo "$opensslRoot" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Compile-check Windows SHM-to-IOCTL bridge (b2b_win_bridge.c)
+        shell: cmd
+        run: cl /nologo /W3 /O2 /I drivers/shared /I drivers/windows/driver drivers/windows/bridge/b2b_win_bridge.c /Fe:target/b2b_win_bridge.exe
 
       - name: Type-check & build React frontend
         working-directory: apps/desktop
@@ -166,5 +137,49 @@ jobs:
       - name: Check Tauri 2 Rust backend compilation
         working-directory: apps/desktop/src-tauri
         run: cargo check
-        env:
-          OPENSSL_DIR: ${{ runner.os == 'macOS' && '/opt/homebrew/opt/openssl@3' || env.OPENSSL_DIR }}
+
+  macos-full:
+    name: macOS Core Workspace, Universal B2BMaster.driver & Tauri 2 Desktop (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            apps/desktop/src-tauri/target
+          key: macos-cargo-${{ hashFiles('Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml') }}
+          restore-keys: macos-cargo-
+
+      - name: Install macOS audio & crypto libraries
+        run: |
+          brew install opus flac openssl@3
+          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix)/lib:/usr/local/lib" >> "$GITHUB_ENV"
+
+      - name: Build & test core Rust workspace
+        run: cargo test --workspace
+
+      - name: Build & verify Universal macOS B2BMaster.driver (arm64 + x86_64)
+        run: |
+          cmake -S drivers/macos -B drivers/macos/build
+          cmake --build drivers/macos/build --config Release
+          lipo -info drivers/macos/build/B2BMaster.driver/Contents/MacOS/B2BMaster
+          if [ -f drivers/macos/build/CTestTestfile.cmake ]; then
+            ctest --test-dir drivers/macos/build --output-on-failure
+          fi
+
+      - name: Type-check & build React frontend
+        working-directory: apps/desktop
+        run: npm install && npm run build
+
+      - name: Check Tauri 2 Rust backend compilation
+        working-directory: apps/desktop/src-tauri
+        run: cargo check

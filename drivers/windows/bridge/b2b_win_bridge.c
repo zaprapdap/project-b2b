@@ -3,7 +3,8 @@
  *
  * Reads pre-mixed 48 kHz stereo float32 frames from B2B Connect's shared-memory ring
  * (`drivers/shared/b2b_shm_ring.h`) and feeds them to `\\.\B2BMasterAudio` via
- * `IOCTL_B2B_WRITE_AUDIO_FRAMES`. Automatically recovers across app restart and sleep/wake.
+ * `IOCTL_B2B_WRITE_AUDIO_FRAMES`. Automatically recovers across app restart, sleep/wake,
+ * and stale producer heartbeats using unified `%LOCALAPPDATA%\B2BConnect\b2b_connect_master_v1.shm`.
  */
 
 #ifdef _WIN32
@@ -26,8 +27,45 @@ static BOOL WINAPI ctrl_handler(DWORD ctrl_type) {
     return FALSE;
 }
 
+static uint64_t b2b_win_now_unix_ns(void) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER ui;
+    ui.LowPart = ft.dwLowDateTime;
+    ui.HighPart = ft.dwHighDateTime;
+    /* FILETIME epoch (1601-01-01) to Unix epoch (1970-01-01) in 100 ns ticks */
+    const uint64_t EPOCH_DIFF = 116444736000000000ULL;
+    if (ui.QuadPart < EPOCH_DIFF) return 0u;
+    return (ui.QuadPart - EPOCH_DIFF) * 100ULL;
+}
+
+static void resolve_default_shm_path(int argc, char **argv, char *out, size_t cap) {
+    if (argc > 1 && argv[1] && argv[1][0] != '\0') {
+        snprintf(out, cap, "%s", argv[1]);
+        return;
+    }
+    DWORD env_len = GetEnvironmentVariableA("B2B_SHM_PATH", out, (DWORD)cap);
+    if (env_len > 0 && env_len < (DWORD)cap) {
+        return;
+    }
+    char local_app[MAX_PATH];
+    DWORD la_len = GetEnvironmentVariableA("LOCALAPPDATA", local_app, MAX_PATH);
+    if (la_len > 0 && la_len < MAX_PATH) {
+        snprintf(out, cap, "%s\\B2BConnect\\b2b_connect_master_v1.shm", local_app);
+        return;
+    }
+    char temp_dir[MAX_PATH];
+    DWORD td_len = GetTempPathA(MAX_PATH, temp_dir);
+    if (td_len > 0 && td_len < MAX_PATH) {
+        snprintf(out, cap, "%sB2BConnect\\b2b_connect_master_v1.shm", temp_dir);
+        return;
+    }
+    snprintf(out, cap, "b2b_connect_master_v1.shm");
+}
+
 int main(int argc, char **argv) {
-    const char *shm_path = (argc > 1) ? argv[1] : "b2b_connect_master_v1.shm";
+    char shm_path[MAX_PATH * 2];
+    resolve_default_shm_path(argc, argv, shm_path, sizeof(shm_path));
     SetConsoleCtrlHandler(ctrl_handler, TRUE);
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
 
@@ -60,7 +98,7 @@ int main(int argc, char **argv) {
             h_file = CreateFileA(
                 shm_path,
                 GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 NULL,
                 OPEN_EXISTING,
                 FILE_ATTRIBUTE_NORMAL,
@@ -70,7 +108,14 @@ int main(int argc, char **argv) {
                 Sleep(250);
                 continue;
             }
-            h_map = CreateFileMappingA(h_file, NULL, PAGE_READWRITE, 0, sizeof(B2BMasterShmV1), NULL);
+            LARGE_INTEGER fsz;
+            if (!GetFileSizeEx(h_file, &fsz) || (uint64_t)fsz.QuadPart < sizeof(B2BMasterShmV1)) {
+                CloseHandle(h_file);
+                h_file = INVALID_HANDLE_VALUE;
+                Sleep(250);
+                continue;
+            }
+            h_map = CreateFileMappingA(h_file, NULL, PAGE_READWRITE, 0, (DWORD)sizeof(B2BMasterShmV1), NULL);
             if (!h_map) {
                 CloseHandle(h_file);
                 h_file = INVALID_HANDLE_VALUE;
@@ -88,6 +133,7 @@ int main(int argc, char **argv) {
                 Sleep(250);
                 continue;
             }
+            last_epoch = B2B_LOAD_ACQ(&shm->producer_epoch);
             B2B_STORE_REL(&shm->consumer_active, 1u);
         }
 
@@ -95,10 +141,10 @@ int main(int argc, char **argv) {
         if (cur_epoch != last_epoch) {
             DWORD dummy = 0;
             DeviceIoControl(h_dev, IOCTL_B2B_RESET_RING, NULL, 0, NULL, 0, &dummy, NULL);
-            last_epoch = cur_epoch;
         }
 
-        uint32_t read_frames = b2b_shm_read_frames(shm, block, 480);
+        uint64_t now_ns = b2b_win_now_unix_ns();
+        uint32_t read_frames = b2b_shm_read_frames_ex(shm, block, 480, now_ns, &last_epoch);
         if (read_frames > 0) {
             DWORD bytes_out = 0;
             BOOL ok = DeviceIoControl(

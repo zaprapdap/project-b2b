@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: B2B Connect Release Packaging
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-binaries:
+    name: Package Linux Server & CLI Binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build deps
+        run: sudo apt-get update && sudo apt-get install -y libopus-dev libflac-dev libssl-dev libasound2-dev pkg-config
+      - name: Build release binaries
+        run: cargo build --release --locked --bin b2b-signaling-server --bin b2b-node
+      - name: Archive Linux binaries
+        run: |
+          mkdir -p dist-release
+          tar -czf dist-release/b2b-connect-linux-x86_64.tar.gz -C target/release b2b-signaling-server b2b-node
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b2b-connect-linux-x86_64
+          path: dist-release/b2b-connect-linux-x86_64.tar.gz
+
+  build-macos-bundle:
+    name: Package macOS Desktop App & Universal B2BMaster.driver
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install macOS deps
+        run: |
+          brew install opus flac openssl@3
+          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=$(brew --prefix)/lib:/usr/local/lib" >> "$GITHUB_ENV"
+      - name: Build Universal B2BMaster.driver
+        run: |
+          cmake -S drivers/macos -B drivers/macos/build
+          cmake --build drivers/macos/build --config Release
+          lipo -info drivers/macos/build/B2BMaster.driver/Contents/MacOS/B2BMaster
+          tar -czf B2BMaster-driver-macos-universal.tar.gz -C drivers/macos/build B2BMaster.driver
+      - name: Build Tauri 2 Desktop App (.app / .dmg)
+        working-directory: apps/desktop
+        run: |
+          npm install
+          npx tauri build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b2b-connect-macos
+          path: |
+            B2BMaster-driver-macos-universal.tar.gz
+            apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
+            apps/desktop/src-tauri/target/release/bundle/macos/*.app
+
+  build-windows-bundle:
+    name: Package Windows Desktop App & Bridge
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Install Windows OpenSSL, Opus, and libFLAC
+        shell: pwsh
+        run: |
+          function Find-OpenSslRoot {
+            foreach ($dir in @("C:\Program Files\OpenSSL-Win64", "C:\Program Files\OpenSSL", "C:\OpenSSL-Win64", "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows")) {
+              if ((Test-Path "$dir\include\openssl\ssl.h") -and ((Test-Path "$dir\lib\VC\x64\MD\libssl.lib") -or (Test-Path "$dir\lib\libssl.lib"))) { return $dir }
+            }
+            return $null
+          }
+          $opensslRoot = Find-OpenSslRoot
+          if (-not $opensslRoot) { choco install openssl --force --no-progress -y; $opensslRoot = Find-OpenSslRoot }
+          if (-not $opensslRoot) { vcpkg install openssl:x64-windows; $opensslRoot = Find-OpenSslRoot }
+          if (-not $opensslRoot) { throw "OpenSSL not found" }
+          echo "OPENSSL_DIR=$opensslRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+          echo "$opensslRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          echo "$opensslRoot" | Out-File -FilePath $env:GITHUB_PATH -Append
+          vcpkg install opus:x64-windows libflac:x64-windows
+          echo "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Build Windows Virtual Audio Bridge (b2b_win_bridge.exe)
+        shell: cmd
+        run: |
+          cl /nologo /W3 /O2 /I drivers\shared /I drivers\windows\driver drivers\windows\bridge\b2b_win_bridge.c /Fe:b2b_win_bridge.exe
+      - name: Stage Runtime DLLs for End-User Windows Bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-win-runtime | Out-Null
+          Copy-Item b2b_win_bridge.exe dist-win-runtime\
+          foreach ($dir in @("$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin", "$env:OPENSSL_DIR\bin", "$env:OPENSSL_DIR")) {
+            if (Test-Path $dir) {
+              Get-ChildItem -Path $dir -Filter "*.dll" -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match "^(opus|FLAC|libFLAC|ogg|libssl|libcrypto)" } |
+                Copy-Item -Destination dist-win-runtime\ -Force
+            }
+          }
+      - name: Build Tauri 2 Desktop App (.msi / .exe)
+        working-directory: apps/desktop
+        run: |
+          npm install
+          npx tauri build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: b2b-connect-windows
+          path: |
+            apps/desktop/src-tauri/target/release/bundle/msi/*.msi
+            apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
+            dist-win-runtime/*

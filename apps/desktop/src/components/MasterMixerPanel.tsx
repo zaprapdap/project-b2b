@@ -7,12 +7,12 @@ interface Props {
   snapshot: EngineSnapshotDto;
   onSetChannel: (
     idx: number,
-    patch: { gain_db?: number; muted?: boolean; solo?: boolean }
+    patch: { gainDb?: number; muted?: boolean; solo?: boolean }
   ) => void;
   onSetMaster: (patch: {
-    gain_db?: number;
+    gainDb?: number;
     muted?: boolean;
-    limiter_enabled?: boolean;
+    limiterEnabled?: boolean;
   }) => void;
   onClearClips: () => void;
   onStartRecording: (format: string) => void;
@@ -51,7 +51,7 @@ export const MasterMixerPanel: React.FC<Props> = ({
             max={12}
             step={0.5}
             value={Math.max(-60, snapshot.dj1_gain_db)}
-            onChange={(e) => onSetChannel(0, { gain_db: parseFloat(e.target.value) })}
+            onChange={(e) => onSetChannel(0, { gainDb: parseFloat(e.target.value) })}
           />
           <div style={{ display: "flex", gap: 8 }}>
             <button
@@ -90,7 +90,7 @@ export const MasterMixerPanel: React.FC<Props> = ({
             max={12}
             step={0.5}
             value={Math.max(-60, snapshot.dj2_gain_db)}
-            onChange={(e) => onSetChannel(1, { gain_db: parseFloat(e.target.value) })}
+            onChange={(e) => onSetChannel(1, { gainDb: parseFloat(e.target.value) })}
           />
           <div style={{ display: "flex", gap: 8 }}>
             <button
@@ -129,7 +129,7 @@ export const MasterMixerPanel: React.FC<Props> = ({
             max={12}
             step={0.5}
             value={Math.max(-60, snapshot.master_gain_db)}
-            onChange={(e) => onSetMaster({ gain_db: parseFloat(e.target.value) })}
+            onChange={(e) => onSetMaster({ gainDb: parseFloat(e.target.value) })}
           />
           <div style={{ display: "flex", gap: 8 }}>
             <button
@@ -144,7 +144,7 @@ export const MasterMixerPanel: React.FC<Props> = ({
               type="button"
               className={`btn ${snapshot.limiter_enabled ? "primary" : ""}`}
               style={{ flex: 1 }}
-              onClick={() => onSetMaster({ limiter_enabled: !snapshot.limiter_enabled })}
+              onClick={() => onSetMaster({ limiterEnabled: !snapshot.limiter_enabled })}
             >
               LIMITER {snapshot.limiter_enabled ? "ON" : "OFF"}
             </button>

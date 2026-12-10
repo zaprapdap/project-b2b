@@ -100,6 +100,8 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void (async () => {
+      const sigUrl = await runCmd<string>("get_signaling_url");
+      if (sigUrl) setSignalingUrl(sigUrl);
       const inv = await runCmd<DeviceInventoryDto>("list_audio_devices");
       if (inv) setDevices(inv);
       const diag = await runCmd<DiagnosticDto[]>("run_audio_diagnostics");
@@ -138,15 +140,23 @@ export const App: React.FC = () => {
 
   const handleCopyInvite = async () => {
     if (!snapshot.invite_url) return;
-    await navigator.clipboard.writeText(snapshot.invite_url);
-    setNoticeMsg(`Copied invitation link: ${snapshot.invite_url}`);
+    try {
+      await navigator.clipboard.writeText(snapshot.invite_url);
+      setNoticeMsg(`Copied invitation link: ${snapshot.invite_url}`);
+    } catch (err) {
+      setErrorMsg(`Clipboard write failed: ${String(err)}`);
+    }
   };
 
   const handleExportDiagnostics = async () => {
     const json = await runCmd<string>("export_diagnostics_json");
     if (json) {
-      await navigator.clipboard.writeText(json);
-      setNoticeMsg("Copied privacy-safe local diagnostics JSON to clipboard.");
+      try {
+        await navigator.clipboard.writeText(json);
+        setNoticeMsg("Copied privacy-safe local diagnostics JSON to clipboard.");
+      } catch (err) {
+        setErrorMsg(`Clipboard write failed: ${String(err)}`);
+      }
     }
   };
 
@@ -435,7 +445,7 @@ export const App: React.FC = () => {
                   <input
                     id="rec-dir-input"
                     className="input mono"
-                    placeholder="Default system temp / recordings folder"
+                    placeholder="Default: ~/Music/B2B Connect Recordings"
                     value={recordingDir}
                     onChange={(e) => setRecordingDir(e.target.value)}
                   />
@@ -452,11 +462,13 @@ export const App: React.FC = () => {
                 </div>
                 <p style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
                   <strong>macOS:</strong> Run <code>drivers/macos/scripts/install_macos_driver.sh</code>{" "}
-                  (installs signed Core Audio HAL plugin into <code>/Library/Audio/Plug-Ins/HAL</code>).
+                  to install <code>B2BMaster.driver</code> into <code>/Library/Audio/Plug-Ins/HAL</code>{" "}
+                  (release builds require Apple Developer ID signing &amp; notarization).
                   <br />
                   <strong>Windows:</strong> Run{" "}
                   <code>drivers/windows/scripts/install_windows_driver.ps1</code> as Administrator
-                  (uses signed WaveRT package; never disables Secure Boot).
+                  to install the WaveRT <code>B2BMaster.sys</code> package (public distribution
+                  requires Microsoft Partner Center attestation signing; never disables Secure Boot).
                 </p>
                 <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
                   Privacy Guarantee: All media is DTLS-SRTP encrypted. B2B Connect never scans your

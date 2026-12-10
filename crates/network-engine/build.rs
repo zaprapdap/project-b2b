@@ -92,6 +92,7 @@ fn main() {
         println!("cargo:rustc-link-lib=static=b2b_openssl_shim");
         println!("cargo:rustc-link-lib=libssl");
         println!("cargo:rustc-link-lib=libcrypto");
+        println!("cargo:rustc-link-lib=crypt32");
         return;
     }
 
@@ -110,9 +111,12 @@ fn main() {
         }
     }
     if let Ok(openssl_dir) = env::var("OPENSSL_DIR") {
-        cmd.arg(format!("-I{}/include", openssl_dir));
-        println!("cargo:rustc-link-search=native={}/lib", openssl_dir);
-        println!("cargo:rustc-link-search=native={}/lib64", openssl_dir);
+        let trimmed = openssl_dir.trim();
+        if !trimmed.is_empty() {
+            cmd.arg(format!("-I{}/include", trimmed));
+            println!("cargo:rustc-link-search=native={}/lib", trimmed);
+            println!("cargo:rustc-link-search=native={}/lib64", trimmed);
+        }
     }
 
     let status = cmd

@@ -66,8 +66,10 @@ impl StereoMeter {
         let mut new_clips = 0u64;
 
         for f in 0..frames {
-            let l = interleaved[f * 2].abs();
-            let r = interleaved[f * 2 + 1].abs();
+            let raw_l = interleaved[f * 2];
+            let raw_r = interleaved[f * 2 + 1];
+            let l = if raw_l.is_finite() { raw_l.abs() } else { 0.0 };
+            let r = if raw_r.is_finite() { raw_r.abs() } else { 0.0 };
             sum_sq_l += (l as f64) * (l as f64);
             sum_sq_r += (r as f64) * (r as f64);
             if l > block_peak_l {
