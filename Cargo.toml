@@ -9,6 +9,7 @@ members = [
     "crates/audio-playback",
     "crates/audio-mixer",
     "crates/recording-engine",
+    "crates/virtual-audio",
     "crates/network-engine",
     "crates/session-manager",
     "apps/signaling-server",

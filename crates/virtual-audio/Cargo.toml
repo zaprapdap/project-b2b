@@ -1,0 +1,10 @@
+[package]
+name = "b2b-virtual-audio"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "Platform-independent shared-memory transport and health monitor for the B2B Master virtual audio device"
+
+[dependencies]
+b2b-audio-protocol = { path = "../../protocols/audio-protocol" }
+b2b-audio-capture = { path = "../audio-capture" }

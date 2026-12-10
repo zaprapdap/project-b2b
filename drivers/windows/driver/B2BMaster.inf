@@ -1,0 +1,67 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; B2B Connect Virtual Audio Device INF ("B2B Master")
+; Target: Windows 10 / 11 (x64 & ARM64)
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/10/2026,0.1.0.0
+CatalogFile = B2BMaster.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+222 = %DiskDescription%,,,
+
+[SourceDisksFiles]
+B2BMaster.sys = 222
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ManufacturerName% = B2BConnectModels, NTamd64.10.0, NTarm64.10.0
+
+[B2BConnectModels.NTamd64.10.0]
+%B2BMaster.DeviceDesc% = B2BMaster_Install, ROOT\B2BMasterAudio
+
+[B2BConnectModels.NTarm64.10.0]
+%B2BMaster.DeviceDesc% = B2BMaster_Install, ROOT\B2BMasterAudio
+
+[B2BMaster_Install.NT]
+Include   = ks.inf, wdmaudio.inf
+Needs     = KS.Registration, WDMAUDIO.Registration
+CopyFiles = B2BMaster_CopyFiles
+AddReg    = B2BMaster_AddReg
+
+[B2BMaster_CopyFiles]
+B2BMaster.sys
+
+[B2BMaster_AddReg]
+HKR,,FriendlyName,,%B2BMaster.FriendlyName%
+HKR,,AssociatedFilters,,"wdmaud,swmidi,redbook"
+HKR,,Driver,,B2BMaster.sys
+HKR,Drivers,SubClasses,,"wave,mixer"
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%B2BMaster.FriendlyName%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%B2BMaster.FriendlyName%
+
+[B2BMaster_Install.NT.Services]
+AddService = B2BMaster, 0x00000002, B2BMaster_Service_Inst
+
+[B2BMaster_Service_Inst]
+DisplayName   = %B2BMaster.SvcDesc%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\B2BMaster.sys
+
+[Strings]
+ProviderName         = "B2B Connect Open Source"
+ManufacturerName     = "B2B Connect Open Source"
+DiskDescription      = "B2B Connect Virtual Audio Driver Installation Media"
+B2BMaster.DeviceDesc = "B2B Master Virtual Audio Device"
+B2BMaster.FriendlyName = "B2B Master"
+B2BMaster.SvcDesc    = "B2B Connect Virtual Audio Driver (B2B Master)"
