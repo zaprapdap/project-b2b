@@ -1,0 +1,9 @@
+[package]
+name = "b2b-sync-protocol"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR CC0-1.0"
+description = "WAN clock-offset and musical tempo/beat-phase synchronization protocol for B2B Connect"
+
+[dependencies]
+b2b-session-protocol = { path = "../session-protocol" }

@@ -1,0 +1,9 @@
+[package]
+name = "b2b-telemetry"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "Privacy-preserving local diagnostics ring buffer and health exporter for B2B Connect"
+
+[dependencies]
+b2b-session-protocol = { path = "../../protocols/session-protocol" }

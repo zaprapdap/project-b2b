@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "protocols/audio-protocol",
     "protocols/session-protocol",
+    "protocols/sync-protocol",
     "crates/audio-codec",
     "crates/audio-engine",
     "crates/audio-capture",
@@ -12,9 +13,14 @@ members = [
     "crates/virtual-audio",
     "crates/network-engine",
     "crates/session-manager",
+    "crates/sync-engine",
+    "crates/dj-integrations",
+    "crates/telemetry",
     "apps/signaling-server",
+    "apps/b2b-node",
     "tests/audio",
     "tests/networking",
+    "tests/integration",
 ]
 exclude = [
     "apps/desktop/src-tauri",
