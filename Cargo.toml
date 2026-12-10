@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "protocols/audio-protocol",
+    "protocols/session-protocol",
+    "crates/audio-codec",
+    "crates/audio-engine",
+    "crates/audio-capture",
+    "crates/audio-playback",
+    "crates/network-engine",
+    "crates/session-manager",
+    "apps/signaling-server",
+    "tests/networking",
+]
+exclude = [
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

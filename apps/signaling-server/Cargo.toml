@@ -1,0 +1,11 @@
+[package]
+name = "b2b-signaling-server"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "Self-hostable account-free WebSocket signaling server with rate limiting, TTL sessions, and coturn credential minter"
+
+[dependencies]
+b2b-session-protocol = { path = "../../protocols/session-protocol" }
+b2b-session-manager = { path = "../../crates/session-manager" }
+b2b-network-engine = { path = "../../crates/network-engine" }

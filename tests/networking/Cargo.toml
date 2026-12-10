@@ -1,0 +1,15 @@
+[package]
+name = "b2b-networking-tests"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "End-to-end WebRTC DTLS-SRTP, ICE, TURN relay, Opus audio, packet loss, and ICE restart tests"
+
+[dev-dependencies]
+b2b-audio-protocol = { path = "../../protocols/audio-protocol" }
+b2b-session-protocol = { path = "../../protocols/session-protocol" }
+b2b-audio-codec = { path = "../../crates/audio-codec" }
+b2b-audio-engine = { path = "../../crates/audio-engine" }
+b2b-network-engine = { path = "../../crates/network-engine" }
+b2b-session-manager = { path = "../../crates/session-manager" }
+b2b-signaling-server = { path = "../../apps/signaling-server" }
