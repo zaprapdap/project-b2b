@@ -7,9 +7,12 @@ members = [
     "crates/audio-engine",
     "crates/audio-capture",
     "crates/audio-playback",
+    "crates/audio-mixer",
+    "crates/recording-engine",
     "crates/network-engine",
     "crates/session-manager",
     "apps/signaling-server",
+    "tests/audio",
     "tests/networking",
 ]
 exclude = [

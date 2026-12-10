@@ -1,0 +1,13 @@
+[package]
+name = "b2b-audio-tests"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+description = "Comprehensive automated audio QA suite (Section 14.1)"
+
+[dev-dependencies]
+b2b-audio-protocol = { path = "../../protocols/audio-protocol" }
+b2b-audio-codec = { path = "../../crates/audio-codec" }
+b2b-audio-engine = { path = "../../crates/audio-engine" }
+b2b-audio-mixer = { path = "../../crates/audio-mixer" }
+b2b-recording-engine = { path = "../../crates/recording-engine" }
