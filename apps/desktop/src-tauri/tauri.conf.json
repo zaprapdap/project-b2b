@@ -12,6 +12,7 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "B2B Connect",
         "width": 1220,
         "height": 800,
@@ -28,6 +29,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
     "license": "GPL-3.0-or-later",
     "category": "Music",
     "shortDescription": "Open-source remote B2B DJ collaboration platform",

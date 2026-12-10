@@ -494,16 +494,19 @@ mod tests {
 
     #[test]
     fn verifies_exact_c11_header_binary_abi_and_cross_language_ipc() {
-        // Compile a real C11 consumer directly including `drivers/shared/b2b_shm_ring.h`
-        // to prove byte-exact layout & atomic interoperability with Rust `VirtualMasterProducer`.
+        // Compile a real native C11 (Unix) or C++17 (Windows) consumer directly including
+        // `drivers/shared/b2b_shm_ring.h` to prove byte-exact layout & atomic interoperability
+        // with Rust `VirtualMasterProducer`.
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let header_dir = manifest_dir.join("../../drivers/shared");
-        let c_src = std::env::temp_dir().join("b2b_abi_check.c");
-        let c_bin = std::env::temp_dir().join("b2b_abi_check_bin");
         let shm_path = std::env::temp_dir().join("b2b_abi_check.shm");
         let _ = std::fs::remove_file(&shm_path);
 
-        let code = r#"
+        #[cfg(unix)]
+        let (c_src, c_bin) = {
+            let c_src = std::env::temp_dir().join("b2b_abi_check.c");
+            let c_bin = std::env::temp_dir().join("b2b_abi_check_bin");
+            let code = r#"
 #include <stdio.h>
 #include <stddef.h>
 #include <fcntl.h>
@@ -541,17 +544,84 @@ int main(int argc, char **argv) {
     return 0;
 }
 "#;
-        std::fs::write(&c_src, code).unwrap();
-        let cc_status = Command::new("cc")
-            .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-I"])
-            .arg(&header_dir)
-            .arg(&c_src)
-            .arg("-o")
-            .arg(&c_bin)
-            .arg("-lm")
-            .status()
-            .expect("invoke cc for C11 ABI check");
-        assert!(cc_status.success(), "C11 ABI test failed to compile");
+            std::fs::write(&c_src, code).unwrap();
+            let cc_status = Command::new("cc")
+                .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-I"])
+                .arg(&header_dir)
+                .arg(&c_src)
+                .arg("-o")
+                .arg(&c_bin)
+                .arg("-lm")
+                .status()
+                .expect("invoke cc for C11 ABI check");
+            assert!(cc_status.success(), "C11 ABI test failed to compile");
+            (c_src, c_bin)
+        };
+
+        #[cfg(windows)]
+        let (c_src, c_bin) = {
+            let c_src = std::env::temp_dir().join("b2b_abi_check.cpp");
+            let c_bin = std::env::temp_dir().join("b2b_abi_check_bin.exe");
+            let c_obj = std::env::temp_dir().join("b2b_abi_check.obj");
+            let code = r#"
+#include <windows.h>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include "b2b_shm_ring.h"
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    if (offsetof(B2BMasterShmV1, write_frame_index) != 64) return 10;
+    if (offsetof(B2BMasterShmV1, read_frame_index) != 128) return 11;
+    if (offsetof(B2BMasterShmV1, samples) != 192) return 12;
+
+    HANDLE hFile = CreateFileA(
+        argv[1],
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    if (hFile == INVALID_HANDLE_VALUE) return 13;
+    HANDLE hMap = CreateFileMappingA(hFile, NULL, PAGE_READWRITE, 0, (DWORD)sizeof(B2BMasterShmV1), NULL);
+    CloseHandle(hFile);
+    if (!hMap) return 14;
+    B2BMasterShmV1 *shm = (B2BMasterShmV1 *)MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(B2BMasterShmV1));
+    CloseHandle(hMap);
+    if (!shm) return 14;
+    if (!b2b_shm_validate(shm)) return 15;
+
+    float out[512];
+    uint32_t read = b2b_shm_read_frames(shm, out, 256);
+    if (read != 256) return 16;
+    if (std::fabs(out[0] - 0.75f) > 1e-5f || std::fabs(out[1] + 0.25f) > 1e-5f) return 17;
+
+    uint32_t read2 = b2b_shm_read_frames(shm, out, 64);
+    if (read2 != 0) return 18;
+    for (int i = 0; i < 128; i++) {
+        if (out[i] != 0.0f) return 19;
+    }
+
+    UnmapViewOfFile(shm);
+    return 0;
+}
+"#;
+            std::fs::write(&c_src, code).unwrap();
+            let cc_status = Command::new("cl")
+                .args(["/nologo", "/std:c++17", "/EHsc", "/O2"])
+                .arg(format!("/I{}", header_dir.display()))
+                .arg(&c_src)
+                .arg(format!("/Fo{}", c_obj.display()))
+                .arg(format!("/Fe{}", c_bin.display()))
+                .status()
+                .expect("invoke cl.exe for Windows C++17 ABI check");
+            let _ = std::fs::remove_file(&c_obj);
+            assert!(cc_status.success(), "Windows C++17 ABI test failed to compile");
+            (c_src, c_bin)
+        };
 
         let mut prod = VirtualMasterProducer::open_at(&shm_path).unwrap();
         let mut stereo = vec![0.0f32; 256 * 2];
@@ -564,10 +634,10 @@ int main(int argc, char **argv) {
         let run_status = Command::new(&c_bin)
             .arg(&shm_path)
             .status()
-            .expect("execute C11 ABI consumer");
+            .expect("execute cross-language ABI consumer");
         assert!(
             run_status.success(),
-            "C11 shared-memory consumer failed with code {:?}",
+            "cross-language shared-memory consumer failed with code {:?}",
             run_status.code()
         );
         assert_eq!(prod.stats().underrun_count, 1);

@@ -13,28 +13,37 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
     if target_os == "windows" {
-        // MSVC / clang-cl support when building on Windows with OpenSSL (vcpkg / OPENSSL_DIR)
+        // MSVC / clang-cl support when building on Windows with OpenSSL (Shining Light / choco / vcpkg)
+        let win_obj = out_dir.join("openssl_dtls_shim.obj");
         let cc = env::var("CC").unwrap_or_else(|_| "cl".to_string());
         let mut cmd = Command::new(&cc);
         if let Ok(openssl_dir) = env::var("OPENSSL_DIR") {
             cmd.arg(format!("/I{}\\include", openssl_dir));
-            println!("cargo:rustc-link-search=native={}\\lib", openssl_dir);
+            for sub in ["lib", "lib\\VC\\x64\\MD", "lib\\VC\\x64\\MT"] {
+                let candidate = PathBuf::from(&openssl_dir).join(sub);
+                if candidate.exists() {
+                    println!("cargo:rustc-link-search=native={}", candidate.display());
+                }
+            }
         }
         let status = cmd
             .args([
+                "/nologo",
                 "/c",
                 "/O2",
                 "/W3",
+                "/std:c11",
                 "csrc/openssl_dtls_shim.c",
-                &format!("/Fo{}", obj_path.display()),
+                &format!("/Fo{}", win_obj.display()),
             ])
             .status()
             .expect("failed to invoke C compiler on Windows");
         assert!(status.success(), "failed to compile openssl_dtls_shim.c");
 
         let lib_status = Command::new("lib")
+            .arg("/NOLOGO")
             .arg(format!("/OUT:{}", out_dir.join("b2b_openssl_shim.lib").display()))
-            .arg(&obj_path)
+            .arg(&win_obj)
             .status()
             .expect("failed to invoke lib.exe");
         assert!(lib_status.success(), "failed to archive b2b_openssl_shim.lib");
