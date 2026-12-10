@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Complete self-hostable B2B Connect backend stack (Signaling + coturn + Caddy WSS + Prometheus)
+services:
+  signaling:
+    build:
+      context: ../..
+      dockerfile: infrastructure/deployment/Dockerfile.signaling
+    restart: unless-stopped
+    environment:
+      B2B_BIND_ADDR: "0.0.0.0:8787"
+      B2B_INVITE_BASE: "b2bconnect://join"
+      B2B_STUN_URLS: "stun:${PUBLIC_DOMAIN:-localhost}:3478"
+      B2B_TURN_URLS: "turn:${PUBLIC_DOMAIN:-localhost}:3478?transport=udp,turns:${PUBLIC_DOMAIN:-localhost}:5349?transport=tcp"
+      B2B_COTURN_SECRET: "${B2B_COTURN_SECRET:-CHANGE_ME_TO_STRONG_RANDOM_HEX_SECRET}"
+    ports:
+      - "127.0.0.1:8787:8787"
+
+  coturn:
+    image: coturn/coturn:4.6-alpine
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ../coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
+    command: ["-c", "/etc/coturn/turnserver.conf"]
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - signaling
+
+  prometheus:
+    image: prom/prometheus:latest
+    restart: unless-stopped
+    volumes:
+      - ../monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+
+volumes:
+  caddy_data:
+  caddy_config:

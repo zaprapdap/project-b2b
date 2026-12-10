@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+FROM rust:1.83-bookworm AS builder
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends libssl-dev pkg-config gcc && rm -rf /var/lib/apt/lists/*
+COPY Cargo.toml ./
+COPY protocols ./protocols
+COPY crates ./crates
+COPY apps/signaling-server ./apps/signaling-server
+COPY apps/b2b-node ./apps/b2b-node
+COPY tests ./tests
+RUN cargo build --release --bin b2b-signaling-server
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends libssl3 ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN useradd --system --uid 10001 b2b
+USER b2b
+COPY --from=builder /src/target/release/b2b-signaling-server /usr/local/bin/b2b-signaling-server
+ENV B2B_BIND_ADDR=0.0.0.0:8787
+EXPOSE 8787
+HEALTHCHECK --interval=30s --timeout=3s CMD ["sh", "-c", "exec 3<>/dev/tcp/127.0.0.1/8787 && printf 'GET /healthz HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ok <&3"]
+ENTRYPOINT ["/usr/local/bin/b2b-signaling-server"]
