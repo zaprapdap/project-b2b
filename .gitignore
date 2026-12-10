@@ -1,0 +1,39 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Frontend
+node_modules/
+dist/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+.vite/
+
+# Native drivers / CMake builds
+drivers/macos/build/
+drivers/windows/x64/
+drivers/windows/ARM64/
+drivers/windows/Debug/
+drivers/windows/Release/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.sys
+*.cat
+*.cer
+*.pfx
+
+# Recordings & runtime artifacts
+recordings/
+*.wav
+*.flac
+*.log
+.DS_Store
+Thumbs.db
+.env
+.env.local
