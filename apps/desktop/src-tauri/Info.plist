@@ -4,6 +4,8 @@
 <dict>
   <key>NSMicrophoneUsageDescription</key>
   <string>B2B Connect captures stereo master audio from your DJ controller or audio interface to stream to your remote B2B partner and Master Mixer.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>B2B Connect uses local network discovery to sync BPM and beat phase with Ableton Link-enabled DJ applications (such as djay Pro, Rekordbox, Serato, Traktor, and VirtualDJ) running on your booth.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>

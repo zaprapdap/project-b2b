@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 pub mod commands;
 pub mod driver_installer;
+pub mod preferences;
 pub mod state;
 
 use state::DesktopEngineState;
@@ -12,6 +13,7 @@ pub fn run() {
         .manage(engine_state)
         .invoke_handler(tauri::generate_handler![
             commands::get_engine_snapshot,
+            commands::get_saved_preferences,
             commands::get_signaling_url,
             commands::list_audio_devices,
             commands::run_audio_diagnostics,
@@ -21,6 +23,8 @@ pub fn run() {
             commands::set_audio_devices,
             commands::set_quality_profile,
             commands::set_signaling_url,
+            commands::set_preferred_dj_app,
+            commands::set_recording_dir,
             commands::create_b2b_session,
             commands::join_b2b_session,
             commands::disconnect_session,
@@ -31,6 +35,9 @@ pub fn run() {
             commands::start_multitrack_recording,
             commands::stop_multitrack_recording,
             commands::set_sync_config,
+            commands::set_ableton_link_enabled,
+            commands::handoff_tempo_lead,
+            commands::relock_sync_to_partner,
             commands::export_diagnostics_json,
         ])
         .run(tauri::generate_context!())

@@ -2,8 +2,10 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  DesktopPreferencesDto,
   DeviceInventoryDto,
   DiagnosticDto,
+  DjAppPresetId,
   DjCompatDto,
   DriverInstallerStatusDto,
   EngineSnapshotDto,
@@ -64,14 +66,36 @@ const INITIAL_SNAPSHOT: EngineSnapshotDto = {
   obs_detected: false,
   livestream_label: "Device Unavailable",
   sync_role: "off",
-  sync_tempo_following: false,
+  sync_mode: "bpm_only",
+  sync_tempo_following: true,
   sync_bpm: 0,
   sync_beat_phase: 0,
   sync_bar_position: null,
   sync_clock_quality: 0,
   sync_confidence: 0,
   sync_provenance: "unavailable",
+  link_enabled: false,
+  link_peers_connected: 0,
+  link_local_bpm: 0,
+  link_override_paused: false,
+  link_local_override_bpm: null,
 };
+
+const VALID_APP_PRESETS: DjAppPresetId[] = [
+  "djay_pro",
+  "rekordbox",
+  "serato",
+  "traktor",
+  "virtualdj",
+  "mixxx",
+  "other",
+];
+
+function normalizeAppPreset(val: string): DjAppPresetId {
+  return VALID_APP_PRESETS.includes(val as DjAppPresetId)
+    ? (val as DjAppPresetId)
+    : "djay_pro";
+}
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<NavTab>("session");
@@ -83,6 +107,7 @@ export const App: React.FC = () => {
   const [driverBusy, setDriverBusy] = useState(false);
   const [selectedInput, setSelectedInput] = useState("default");
   const [selectedOutput, setSelectedOutput] = useState("default");
+  const [preferredDjApp, setPreferredDjApp] = useState<DjAppPresetId>("djay_pro");
 
   const [djName, setDjName] = useState("DJ Booth 1");
   const [joinCode, setJoinCode] = useState("");
@@ -112,6 +137,14 @@ export const App: React.FC = () => {
     void (async () => {
       const sigUrl = await runCmd<string>("get_signaling_url");
       if (sigUrl) setSignalingUrl(sigUrl);
+      const prefs = await runCmd<DesktopPreferencesDto>("get_saved_preferences");
+      if (prefs) {
+        if (prefs.dj_name) setDjName(prefs.dj_name);
+        if (prefs.preferred_dj_app) setPreferredDjApp(normalizeAppPreset(prefs.preferred_dj_app));
+        if (prefs.selected_input_id) setSelectedInput(prefs.selected_input_id);
+        if (prefs.selected_output_id) setSelectedOutput(prefs.selected_output_id);
+        if (prefs.recording_dir) setRecordingDir(prefs.recording_dir);
+      }
       await refreshDriverStatus();
       const diag = await runCmd<DiagnosticDto[]>("run_audio_diagnostics");
       if (diag) setDiagnostics(diag);
@@ -143,6 +176,11 @@ export const App: React.FC = () => {
       await refreshDriverStatus();
       setDriverBusy(false);
     }
+  };
+
+  const handleSelectDjApp = (appId: DjAppPresetId) => {
+    setPreferredDjApp(appId);
+    void runCmd("set_preferred_dj_app", { appId });
   };
 
   const handleCreateSession = async () => {
@@ -185,6 +223,23 @@ export const App: React.FC = () => {
     }
   };
 
+  const topbarBpm =
+    snapshot.sync_bpm > 0
+      ? snapshot.sync_bpm
+      : snapshot.link_enabled && snapshot.link_peers_connected > 0
+        ? snapshot.link_local_bpm
+        : 0;
+  const topbarRoleTag =
+    snapshot.sync_role === "master"
+      ? "LEAD"
+      : snapshot.sync_role === "follower"
+        ? snapshot.link_override_paused
+          ? "PAUSED"
+          : "FOLLOW"
+        : snapshot.session_active
+          ? "OFF"
+          : "SOLO";
+
   return (
     <div className="app-shell">
       {/* Persistent Top Bar */}
@@ -205,8 +260,23 @@ export const App: React.FC = () => {
             {snapshot.transport_state}
             {snapshot.rtt_ms !== null ? ` • RTT ${snapshot.rtt_ms.toFixed(0)} ms` : ""}
           </span>
-          {snapshot.sync_bpm > 0 && (
-            <span className="pill mono">{snapshot.sync_bpm.toFixed(1)} BPM</span>
+          {(snapshot.link_enabled || topbarBpm > 0) && (
+            <button
+              type="button"
+              className={`pill mono pill-btn ${
+                snapshot.link_enabled && snapshot.link_peers_connected > 0
+                  ? snapshot.link_override_paused
+                    ? "warn"
+                    : "ok"
+                  : ""
+              }`}
+              onClick={() => setTab("sync")}
+              title="Open Synchronization & Ableton Link controls"
+            >
+              {snapshot.link_enabled ? "LINK" : "SYNC"}
+              {topbarBpm > 0 ? ` • ${topbarBpm.toFixed(1)} BPM` : " • Listening"}
+              {snapshot.link_peers_connected > 0 ? ` • ${topbarRoleTag}` : ""}
+            </button>
           )}
         </div>
       </header>
@@ -385,6 +455,8 @@ export const App: React.FC = () => {
             driverBusy={driverBusy}
             selectedInput={selectedInput}
             selectedOutput={selectedOutput}
+            preferredDjApp={preferredDjApp}
+            onSelectDjApp={handleSelectDjApp}
             onSelectDevices={(inId, outId) => {
               setSelectedInput(inId);
               setSelectedOutput(outId);
@@ -406,6 +478,7 @@ export const App: React.FC = () => {
             onRefreshDriverStatus={() => {
               void refreshDriverStatus();
             }}
+            onGoToSync={() => setTab("sync")}
           />
         )}
 
@@ -438,8 +511,35 @@ export const App: React.FC = () => {
           <SyncPanel
             snapshot={snapshot}
             compatibility={compatibility}
-            onSetSync={(role, tempoFollowing) => {
-              void runCmd("set_sync_config", { role, tempoFollowing });
+            platform={driverStatus?.platform ?? "macos"}
+            preferredDjApp={preferredDjApp}
+            onSelectDjApp={handleSelectDjApp}
+            onToggleLink={async (enabled) => {
+              const res = await runCmd<EngineSnapshotDto>("set_ableton_link_enabled", {
+                enabled,
+              });
+              if (res) setSnapshot(res);
+            }}
+            onSetSync={(role, tempoFollowing, syncMode) => {
+              void runCmd("set_sync_config", { role, tempoFollowing, syncMode });
+            }}
+            onHandoffTempoLead={async (action) => {
+              const res = await runCmd<EngineSnapshotDto>("handoff_tempo_lead", { action });
+              if (res) {
+                setSnapshot(res);
+                setNoticeMsg(
+                  action === "take"
+                    ? "You now have Tempo Lead — your partner will follow your BPM."
+                    : "Passed Tempo Lead to your partner — now following partner BPM."
+                );
+              }
+            }}
+            onRelockToPartner={async () => {
+              const res = await runCmd<EngineSnapshotDto>("relock_sync_to_partner");
+              if (res) {
+                setSnapshot(res);
+                setNoticeMsg("Re-locked local Ableton Link tempo to your remote partner.");
+              }
             }}
           />
         )}
@@ -451,7 +551,7 @@ export const App: React.FC = () => {
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <div>
                   <label className="field-label" htmlFor="sig-url-input">
-                    Signaling Server WebSocket URL (use wss:// in production)
+                    Signaling Server WebSocket URL (saved locally across restarts)
                   </label>
                   <input
                     id="sig-url-input"
@@ -464,8 +564,11 @@ export const App: React.FC = () => {
                   type="button"
                   className="btn primary"
                   onClick={async () => {
-                    const ok = await runCmd("set_signaling_url", { url: signalingUrl });
-                    if (ok !== null) setNoticeMsg(`Updated signaling server to ${signalingUrl}`);
+                    const saved = await runCmd<string>("set_signaling_url", { url: signalingUrl });
+                    if (saved !== null) {
+                      setSignalingUrl(saved);
+                      setNoticeMsg(`Saved signaling server: ${saved}`);
+                    }
                   }}
                 >
                   Save Signaling URL
@@ -475,13 +578,34 @@ export const App: React.FC = () => {
                   <label className="field-label" htmlFor="rec-dir-input">
                     Multitrack Recording Output Folder
                   </label>
-                  <input
-                    id="rec-dir-input"
-                    className="input mono"
-                    placeholder="Default: ~/Music/B2B Connect Recordings"
-                    value={recordingDir}
-                    onChange={(e) => setRecordingDir(e.target.value)}
-                  />
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <input
+                      id="rec-dir-input"
+                      className="input mono"
+                      placeholder="Default: ~/Music/B2B Connect Recordings"
+                      value={recordingDir}
+                      onChange={(e) => setRecordingDir(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={async () => {
+                        const saved = await runCmd<string>("set_recording_dir", {
+                          dir: recordingDir,
+                        });
+                        if (saved !== null) {
+                          setRecordingDir(saved);
+                          setNoticeMsg(
+                            saved
+                              ? `Saved recording folder: ${saved}`
+                              : "Reset recording folder to system default."
+                          );
+                        }
+                      }}
+                    >
+                      Save
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -559,9 +683,9 @@ export const App: React.FC = () => {
                   (Apple Developer ID signed &amp; notarized).
                 </p>
                 <p style={{ fontSize: 12, color: "var(--text-muted)", margin: 0 }}>
-                  Privacy Guarantee: All media is DTLS-SRTP encrypted. B2B Connect never scans your
-                  music library, never uploads local tracks, and never records without explicit
-                  manual activation.
+                  Privacy Guarantee: All media is DTLS-SRTP encrypted. Local preferences stay strictly
+                  on your machine. B2B Connect never scans your music library, never uploads local
+                  tracks, and never records without explicit manual activation.
                 </p>
                 <button type="button" className="btn" onClick={handleExportDiagnostics}>
                   Copy Local Diagnostics JSON

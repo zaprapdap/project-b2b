@@ -8,6 +8,7 @@ description = "Full-stack B2B Connect end-to-end integration tests across signal
 [dev-dependencies]
 b2b-audio-protocol = { path = "../../protocols/audio-protocol" }
 b2b-sync-protocol = { path = "../../protocols/sync-protocol" }
+b2b-sync-engine = { path = "../../crates/sync-engine" }
 b2b-recording-engine = { path = "../../crates/recording-engine" }
 b2b-virtual-audio = { path = "../../crates/virtual-audio" }
 b2b-network-engine = { path = "../../crates/network-engine" }

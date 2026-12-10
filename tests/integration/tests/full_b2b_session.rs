@@ -221,7 +221,8 @@ fn cancellable_host_wait_dynamic_profile_and_shared_controls() {
         monitor_ctrl: Arc::clone(&monitor_ctrl),
         virtual_master: Some(vm),
         sync_role: SyncRole::Master,
-        tempo_following: false,
+        sync_mode: b2b_sync_protocol::SyncMode::BpmOnly,
+        tempo_following: true,
         log: DiagnosticLog::new(64),
     };
 
@@ -275,5 +276,123 @@ fn cancellable_host_wait_dynamic_profile_and_shared_controls() {
     drop(host);
     server.stop();
     let _ = fs::remove_file(&shm_path);
+}
+
+#[test]
+fn wan_ableton_link_bridge_and_one_click_tempo_lead_handoff() {
+    use b2b_sync_engine::LocalLinkDirective;
+    use b2b_sync_protocol::SyncRole;
+
+    let mut srv_cfg = SignalingServerConfig::default();
+    srv_cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+    let mut server = SignalingServerHandle::start(srv_cfg).unwrap();
+    let ws_url = server.ws_url();
+
+    let (mut dj1, mut sig1) = B2BPeerRuntime::host_and_connect(
+        &ws_url,
+        "DJ Maya (djay Pro)",
+        AudioQualityProfile::Performance,
+        None,
+    )
+    .unwrap();
+    let invite_url = dj1.session.invite_url.clone();
+
+    let ws_url_2 = ws_url.clone();
+    let guest_handle = thread::spawn(move || {
+        let (mut dj2, mut sig2) = B2BPeerRuntime::join_and_prepare(
+            &ws_url_2,
+            &invite_url,
+            "DJ Sam (Rekordbox)",
+            AudioQualityProfile::Performance,
+        )
+        .unwrap();
+        dj2.negotiate_as_guest(&mut sig2).unwrap();
+        sig2.close();
+        dj2
+    });
+
+    dj1.negotiate_as_host(&mut sig1).unwrap();
+    sig1.close();
+    let mut dj2 = guest_handle.join().unwrap();
+
+    let spc = dj1.frame_size().samples_per_channel();
+    let silence = vec![0.0f32; spc * 2];
+    for _ in 0..100 {
+        dj1.process_tick(&silence).unwrap();
+        dj2.process_tick(&silence).unwrap();
+        if dj1.network_metrics().state == TransportState::Connected
+            && dj2.network_metrics().state == TransportState::Connected
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(dj1.network_metrics().state, TransportState::Connected);
+    assert_eq!(dj2.network_metrics().state, TransportState::Connected);
+
+    // 1. DJ 1 ingests local Ableton Link timeline (126.50 BPM) -> DJ 2 receives & emits ApplyRemote
+    dj1.ingest_local_link_timeline(SyncTimelineSnapshot {
+        bpm: 126.5,
+        beat_phase: 0.25,
+        bar_position: Some(1.25),
+        quantum: 4,
+        playback_state: PlaybackState::Playing,
+        source_timestamp_us: 0,
+        clock_quality: 1.0,
+        confidence: 0.96,
+        provenance: SyncProvenance::LocalLinkBridge,
+    });
+    dj1.send_sync_pulse();
+    for _ in 0..10 {
+        dj1.process_tick(&silence).unwrap();
+        dj2.process_tick(&silence).unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    match dj2.evaluate_local_link_for_follower(120.0) {
+        LocalLinkDirective::ApplyRemote { bpm, .. } => {
+            assert!((bpm - 126.5).abs() < 0.05, "expected 126.50 BPM, got {}", bpm);
+            dj2.mark_local_link_committed(bpm, false);
+        }
+        other => panic!("expected ApplyRemote for DJ 2, got {:?}", other),
+    }
+
+    // 2. 1-click "Take Tempo Lead" by DJ 2 -> DJ 1 smoothly transitions to Follower over DTLS!
+    let new_role = dj2.handoff_tempo_lead(true);
+    assert_eq!(new_role, SyncRole::Master);
+    for _ in 0..10 {
+        dj1.process_tick(&silence).unwrap();
+        dj2.process_tick(&silence).unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(dj1.sync_engine.role(), SyncRole::Follower);
+    assert_eq!(dj2.sync_engine.role(), SyncRole::Master);
+
+    // 3. DJ 2 pushes 130.00 BPM -> DJ 1 follows cleanly!
+    dj2.ingest_local_link_timeline(SyncTimelineSnapshot {
+        bpm: 130.0,
+        beat_phase: 0.5,
+        bar_position: Some(2.5),
+        quantum: 4,
+        playback_state: PlaybackState::Playing,
+        source_timestamp_us: 0,
+        clock_quality: 1.0,
+        confidence: 0.96,
+        provenance: SyncProvenance::LocalLinkBridge,
+    });
+    dj2.send_sync_pulse();
+    for _ in 0..10 {
+        dj1.process_tick(&silence).unwrap();
+        dj2.process_tick(&silence).unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    match dj1.evaluate_local_link_for_follower(126.5) {
+        LocalLinkDirective::ApplyRemote { bpm, .. } => {
+            assert!((bpm - 130.0).abs() < 0.05, "expected 130.00 BPM on DJ 1, got {}", bpm);
+        }
+        other => panic!("expected ApplyRemote on DJ 1 after handoff, got {:?}", other),
+    }
+
+    server.stop();
 }
 
