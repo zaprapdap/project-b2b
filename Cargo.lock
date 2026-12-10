@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "b2b-audio-capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-audio-engine",
  "b2b-audio-protocol",
@@ -12,21 +12,21 @@ dependencies = [
 
 [[package]]
 name = "b2b-audio-codec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-audio-protocol",
 ]
 
 [[package]]
 name = "b2b-audio-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-audio-protocol",
 ]
 
 [[package]]
 name = "b2b-audio-mixer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-audio-engine",
  "b2b-audio-protocol",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "b2b-audio-playback"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-audio-engine",
  "b2b-audio-protocol",
@@ -42,11 +42,11 @@ dependencies = [
 
 [[package]]
 name = "b2b-audio-protocol"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "b2b-audio-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-audio-codec",
  "b2b-audio-engine",
@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "b2b-dj-integrations"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-session-protocol",
  "b2b-sync-engine",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "b2b-integration-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-audio-mixer",
  "b2b-audio-playback",
@@ -75,6 +75,7 @@ dependencies = [
  "b2b-node",
  "b2b-recording-engine",
  "b2b-signaling-server",
+ "b2b-sync-engine",
  "b2b-sync-protocol",
  "b2b-telemetry",
  "b2b-virtual-audio",
@@ -82,14 +83,14 @@ dependencies = [
 
 [[package]]
 name = "b2b-network-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-audio-protocol",
 ]
 
 [[package]]
 name = "b2b-networking-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-audio-codec",
  "b2b-audio-engine",
@@ -102,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "b2b-node"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-audio-capture",
  "b2b-audio-codec",
@@ -123,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "b2b-recording-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-audio-engine",
  "b2b-audio-protocol",
@@ -132,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "b2b-session-manager"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-network-engine",
  "b2b-session-protocol",
@@ -140,11 +141,11 @@ dependencies = [
 
 [[package]]
 name = "b2b-session-protocol"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "b2b-signaling-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-network-engine",
  "b2b-session-manager",
@@ -153,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "b2b-sync-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-audio-protocol",
  "b2b-sync-protocol",
@@ -161,21 +162,21 @@ dependencies = [
 
 [[package]]
 name = "b2b-sync-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-session-protocol",
 ]
 
 [[package]]
 name = "b2b-telemetry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-session-protocol",
 ]
 
 [[package]]
 name = "b2b-virtual-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "b2b-audio-capture",
  "b2b-audio-protocol",

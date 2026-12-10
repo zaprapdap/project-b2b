@@ -2,6 +2,14 @@
 
 All notable changes to **B2B Connect** are documented in this file.
 
+## [0.2.0] — 2026-12-10
+
+### Live Ableton Link WAN BPM Sync & First-Class Algoriddim djay Pro Support
+- **Embedded Native Ableton Link 4.1.1 Engine (`third_party/ableton-link`, `crates/dj-integrations`):** Integrated the official `Ableton/link` `Link-4.1.1` C++17 SDK (`GPL-2.0-or-later`) + `asio-standalone` (`BSL-1.0`) via an exception-safe cross-platform C ABI shim (`b2b_ableton_link_shim.cpp`) compiled cleanly on Linux, macOS, and Windows MSVC, running on a dedicated off-audio 20 Hz background thread with zero real-time audio/mixer coupling.
+- **Anti-Ping-Pong WAN Sync Bridge & Fluid Beatgrid Stabilization (`protocols/sync-protocol`, `crates/sync-engine`, `apps/b2b-node`):** Added `SyncMode::BpmOnly` (default, works at any Internet latency) and opt-in `SyncMode::BpmAndBeatPhase`, strict one-way `Tempo Lead -> Follow Partner` WAN authority, `±0.03 BPM` Fluid Beatgrid micro-jitter dampening with immediate pitch-ramp tracking, `±0.02 BPM` local echo suppression, gentle manual pitch-fader override pause with `[Re-Lock to Partner]` / `[Take Tempo Lead]`, and 1-click WAN `RoleHandoff` (`Take Tempo Lead` / `Pass Lead ->`).
+- **First-Class Algoriddim djay Pro Support (macOS & Windows):** Added `DjSoftwareKind::DjayPro` ("Algoriddim djay Pro") to the honest DJ capability matrix (`crates/dj-integrations`), OS-aware Audio Setup Wizard routing pills (including the critical `Split Output OFF` stereo/no-cue-bleed guide), 3-step Ableton Link + Deck `SYNC` ON booth checklists, and `USER_GUIDE.md` documentation.
+- **Booth-First Desktop UI & Remembered Local Preferences (`apps/desktop`):** Redesigned `SyncPanel.tsx` (1-toggle Ableton Link Bridge, live `"N local Link app(s) connected"` badge, Solo Local Link Soundcheck while idle, Dynamic Latency Coach, Beat-1 downbeat visualizer + phase sweep bar, collapsible full compatibility matrix), upgraded `AudioWizard.tsx` + persistent top-bar `LINK • BPM • LEAD/FOLLOW` pill, added macOS 15+ `NSLocalNetworkUsageDescription` to `Info.plist`, and added atomic local-only JSON preferences persistence (signaling URL, DJ name, preferred DJ app, audio devices, recording folder, and sync settings).
+
 ## [0.1.0-alpha] — 2026-12-10
 
 ### Sprint 1 & Sprint 2 Hardening, Live OS Audio & Cross-Platform CI

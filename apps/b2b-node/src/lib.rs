@@ -24,8 +24,8 @@ use b2b_recording_engine::{
 };
 use b2b_session_manager::{ActiveSession, SignalingClient};
 use b2b_session_protocol::{ParticipantInfo, SignalingMessage};
-use b2b_sync_engine::{AudioBpmDetector, SyncEngine};
-use b2b_sync_protocol::{SyncMessage, SyncProvenance, SyncRole, SyncTimelineSnapshot};
+use b2b_sync_engine::{AudioBpmDetector, LocalLinkDirective, SyncEngine};
+use b2b_sync_protocol::{SyncMessage, SyncMode, SyncProvenance, SyncRole, SyncTimelineSnapshot};
 use b2b_telemetry::DiagnosticLog;
 use b2b_virtual_audio::{
     evaluate_livestream_status, evaluate_livestream_status_with_probes, LivestreamStatus,
@@ -41,6 +41,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const NEGOTIATION_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SIGNALING_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const DRIFT_ENGAGE_DEADBAND_PPM: f64 = 25.0;
+const LINK_SOURCE_STALE_US: u64 = 3_000_000;
 
 /// Resolve the default signaling server URL from runtime env `B2B_SIGNALING_URL`,
 /// build-time env `B2B_DEFAULT_SIGNALING_URL`, or local loopback fallback for development.
@@ -66,6 +67,7 @@ pub struct RuntimeSharedControls {
     pub monitor_ctrl: Arc<MonitorControls>,
     pub virtual_master: Option<VirtualMasterProducer>,
     pub sync_role: SyncRole,
+    pub sync_mode: SyncMode,
     pub tempo_following: bool,
     pub log: DiagnosticLog,
 }
@@ -250,6 +252,8 @@ pub struct B2BPeerRuntime {
     drift_resample_scratch: Vec<f32>,
     drift_fifo: VecDeque<f32>,
     recorder_error_logged: bool,
+    last_link_update_us: Option<u64>,
+    last_fast_sync_tx_us: u64,
 }
 
 impl B2BPeerRuntime {
@@ -273,7 +277,8 @@ impl B2BPeerRuntime {
             monitor_ctrl: MonitorControls::new(),
             virtual_master,
             sync_role: SyncRole::Master,
-            tempo_following: false,
+            sync_mode: SyncMode::BpmOnly,
+            tempo_following: true,
             log,
         };
         Self::host_with_controls(signaling_url, dj_name, profile, shared)
@@ -315,7 +320,8 @@ impl B2BPeerRuntime {
             monitor_ctrl: MonitorControls::new(),
             virtual_master: None,
             sync_role: SyncRole::Follower,
-            tempo_following: false,
+            sync_mode: SyncMode::BpmOnly,
+            tempo_following: true,
             log: DiagnosticLog::new(256),
         };
         Self::join_with_controls(signaling_url, room_or_invite, dj_name, profile, shared)
@@ -358,6 +364,8 @@ impl B2BPeerRuntime {
         );
         let frame_interleaved = profile.config().frame_size.interleaved_len();
         let mut sync_engine = SyncEngine::new(shared.sync_role);
+        sync_engine.set_is_host(session.is_host);
+        sync_engine.set_sync_mode(shared.sync_mode);
         sync_engine.set_tempo_following(shared.tempo_following);
 
         Ok(Self {
@@ -385,6 +393,8 @@ impl B2BPeerRuntime {
             drift_resample_scratch: vec![0.0f32; (frame_interleaved + 256) * 2],
             drift_fifo: VecDeque::with_capacity(frame_interleaved * 4),
             recorder_error_logged: false,
+            last_link_update_us: None,
+            last_fast_sync_tx_us: 0,
         })
     }
 
@@ -633,18 +643,23 @@ impl B2BPeerRuntime {
         let now_us = self.started_at.elapsed().as_micros() as u64;
         self.local_meter.process_stereo(local_dj_stereo);
 
-        // Universal audio-analysis BPM fallback when acting as Sync Master without a direct DJ app API
-        self.bpm_detector.push_stereo(local_dj_stereo);
+        // Universal audio-analysis BPM fallback ONLY when acting as Sync Master without a fresh direct API/Link source (M2)
         if self.sync_engine.role() == SyncRole::Master {
             let current = self.sync_engine.projected_shared_timeline(now_us);
-            let has_direct_source = matches!(
-                current.provenance,
-                SyncProvenance::DirectAppApi | SyncProvenance::LocalLinkBridge
-            );
+            let link_fresh = self
+                .last_link_update_us
+                .map(|ts| now_us.saturating_sub(ts) < LINK_SOURCE_STALE_US)
+                .unwrap_or(false);
+            let has_direct_source = current.provenance == SyncProvenance::DirectAppApi
+                || (current.provenance == SyncProvenance::LocalLinkBridge && link_fresh);
             if !has_direct_source {
+                self.bpm_detector.push_stereo(local_dj_stereo);
                 let detected = self.bpm_detector.snapshot(now_us);
                 if detected.provenance == SyncProvenance::AudioAnalysis {
                     self.sync_engine.update_local_timeline(detected);
+                } else if current.provenance == SyncProvenance::LocalLinkBridge {
+                    // Link went stale and no audio beat is detected: clear ghost BPM
+                    self.sync_engine.clear_local_timeline();
                 }
             }
         }
@@ -804,20 +819,93 @@ impl B2BPeerRuntime {
         Ok((&self.remote_pcm_scratch, &self.master_pcm_scratch))
     }
 
-    /// Transmit a DTLS-encrypted sync clock ping and (if Master) musical timeline update.
+    /// Transmit a DTLS-encrypted sync clock ping, idempotent handoff retransmit, and (if Master) timeline update.
     pub fn send_sync_pulse(&mut self) {
         if self.transport.state() != TransportState::Connected {
             return;
         }
         let now_us = self.started_at.elapsed().as_micros() as u64;
+        if let Some(handoff) = self.sync_engine.take_pending_handoff_retransmit() {
+            let _ = self.transport.send_control_message(&handoff.to_json_bytes());
+        }
         if let Some(ping) = self.sync_engine.create_clock_ping(now_us) {
             let _ = self.transport.send_control_message(&ping.to_json_bytes());
         }
         if self.sync_engine.role() == SyncRole::Master {
             if let Some(tl) = self.sync_engine.create_timeline_update() {
+                self.last_fast_sync_tx_us = now_us;
                 let _ = self.transport.send_control_message(&tl.to_json_bytes());
             }
         }
+    }
+
+    /// Ingest a live timeline snapshot captured by the off-audio Ableton Link worker thread.
+    ///
+    /// When acting as Tempo Lead (`Master`), immediately publishes significant tempo ramps
+    /// (rate-limited to ~5 Hz / 200 ms) so remote booths follow pitch-fader rides smoothly.
+    pub fn ingest_local_link_timeline(&mut self, mut snapshot: SyncTimelineSnapshot) {
+        let now_us = self.started_at.elapsed().as_micros() as u64;
+        snapshot.source_timestamp_us = now_us;
+        self.last_link_update_us = Some(now_us);
+        self.sync_engine.update_local_timeline(snapshot);
+
+        if self.sync_engine.role() == SyncRole::Master
+            && self.transport.state() == TransportState::Connected
+            && self.sync_engine.has_significant_master_tempo_change()
+            && now_us.saturating_sub(self.last_fast_sync_tx_us) >= 200_000
+        {
+            if let Some(tl) = self.sync_engine.create_timeline_update() {
+                self.last_fast_sync_tx_us = now_us;
+                let _ = self.transport.send_control_message(&tl.to_json_bytes());
+            }
+        }
+    }
+
+    /// Evaluate the local Ableton Link BPM on the Follower side using the runtime's monotonic clock.
+    pub fn evaluate_local_link_for_follower(&mut self, local_bpm: f64) -> LocalLinkDirective {
+        let now_us = self.started_at.elapsed().as_micros() as u64;
+        self.sync_engine
+            .evaluate_local_link_observation(local_bpm, now_us)
+    }
+
+    /// Reset Follower local Link echo/override memory when local Link peers disconnect or first join (H1).
+    pub fn reset_local_link_echo_state(&mut self) {
+        self.sync_engine.reset_local_link_echo_state();
+    }
+
+    /// Record that the off-audio Link worker committed a remote BPM/phase update to local Ableton Link.
+    pub fn mark_local_link_committed(&mut self, committed_bpm: f64, phase_nudged: bool) {
+        let now_us = self.started_at.elapsed().as_micros() as u64;
+        self.sync_engine
+            .mark_link_committed(committed_bpm, phase_nudged, now_us);
+    }
+
+    /// Resume following partner after a manual local pitch-fader override pause.
+    pub fn relock_sync_to_partner(&mut self) {
+        self.sync_engine.relock_to_partner();
+    }
+
+    /// Execute a 1-click WAN Tempo Lead handoff (`take_lead = true` -> Master; `false` -> Follower).
+    pub fn handoff_tempo_lead(&mut self, take_lead: bool) -> SyncRole {
+        let msg = if take_lead {
+            self.last_fast_sync_tx_us = 0;
+            self.last_link_update_us = None;
+            self.sync_engine.take_tempo_lead()
+        } else {
+            self.sync_engine.pass_tempo_lead()
+        };
+        if self.transport.state() == TransportState::Connected {
+            let _ = self.transport.send_control_message(&msg.to_json_bytes());
+        }
+        let new_role = self.sync_engine.role();
+        self.log.info(
+            "sync",
+            format!(
+                "Tempo Lead handoff -> local role is now {}",
+                new_role.as_str()
+            ),
+        );
+        new_role
     }
 
     pub fn projected_sync_timeline(&self) -> SyncTimelineSnapshot {

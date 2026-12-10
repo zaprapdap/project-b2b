@@ -10,12 +10,14 @@ use crate::driver_installer::{
     inspect_driver_installer, launch_driver_installer as run_driver_installer,
     DriverInstallerStatusDto,
 };
+use crate::preferences::DesktopPreferences;
 use crate::state::{
     AudioDeviceCmd, DesktopEngineState, DeviceDto, DiagnosticDto, DjCompatDto, EngineSnapshotDto,
 };
 use b2b_audio_protocol::AudioQualityProfile;
-use b2b_sync_protocol::SyncRole;
+use b2b_sync_protocol::{SyncMode, SyncRole};
 use serde::Serialize;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::State;
 
@@ -28,6 +30,11 @@ pub struct DeviceInventoryDto {
 #[tauri::command]
 pub fn get_engine_snapshot(state: State<'_, Arc<DesktopEngineState>>) -> EngineSnapshotDto {
     state.snapshot()
+}
+
+#[tauri::command]
+pub fn get_saved_preferences(state: State<'_, Arc<DesktopEngineState>>) -> DesktopPreferences {
+    state.saved_preferences()
 }
 
 #[tauri::command]
@@ -107,6 +114,12 @@ pub fn set_audio_devices(
             output_id: output_id.clone(),
         });
     }
+    let in_copy = input_id.clone();
+    let out_copy = output_id.clone();
+    state.update_preferences(|p| {
+        p.selected_input_id = in_copy;
+        p.selected_output_id = out_copy;
+    });
     state.log.info(
         "audio",
         format!("Selected capture='{}', monitor='{}'", input_id, output_id),
@@ -127,6 +140,8 @@ pub fn set_quality_profile(
             rt.apply_quality_profile(parsed)?;
         }
     }
+    let prof_copy = profile.clone();
+    state.update_preferences(|p| p.quality_profile = prof_copy);
     state
         .log
         .info("audio", format!("Audio quality profile -> {}", profile));
@@ -138,10 +153,51 @@ pub fn set_quality_profile(
 pub fn set_signaling_url(
     state: State<'_, Arc<DesktopEngineState>>,
     url: String,
+) -> Result<String, String> {
+    let trimmed = url.trim().to_string();
+    b2b_session_manager::parse_ws_url(&trimmed).map_err(|e| e.to_string())?;
+    *state.signaling_url.lock().unwrap() = trimmed.clone();
+    let saved = trimmed.clone();
+    state.update_preferences(|p| p.signaling_url = Some(saved));
+    Ok(trimmed)
+}
+
+#[tauri::command]
+pub fn set_preferred_dj_app(
+    state: State<'_, Arc<DesktopEngineState>>,
+    app_id: String,
 ) -> Result<(), String> {
-    b2b_session_manager::parse_ws_url(&url).map_err(|e| e.to_string())?;
-    *state.signaling_url.lock().unwrap() = url;
+    let allowed = [
+        "djay_pro",
+        "rekordbox",
+        "serato",
+        "traktor",
+        "virtualdj",
+        "mixxx",
+        "other",
+    ];
+    if !allowed.contains(&app_id.as_str()) {
+        return Err(format!("unknown DJ app preset '{}'", app_id));
+    }
+    state.update_preferences(|p| p.preferred_dj_app = app_id);
     Ok(())
+}
+
+#[tauri::command]
+pub fn set_recording_dir(
+    state: State<'_, Arc<DesktopEngineState>>,
+    dir: String,
+) -> Result<String, String> {
+    let trimmed = dir.trim().to_string();
+    if trimmed.is_empty() {
+        *state.recording_dir.lock().unwrap() = b2b_recording_engine::default_recording_dir();
+        state.update_preferences(|p| p.recording_dir = None);
+    } else {
+        *state.recording_dir.lock().unwrap() = PathBuf::from(&trimmed);
+        let saved = trimmed.clone();
+        state.update_preferences(|p| p.recording_dir = Some(saved));
+    }
+    Ok(trimmed)
 }
 
 #[tauri::command]
@@ -249,6 +305,14 @@ pub async fn start_multitrack_recording(
     output_dir: Option<String>,
     format: String,
 ) -> Result<(), String> {
+    let fmt_copy = format.clone();
+    let dir_copy = output_dir.clone().filter(|d| !d.trim().is_empty());
+    state.update_preferences(|p| {
+        p.recording_format = fmt_copy;
+        if let Some(d) = dir_copy {
+            p.recording_dir = Some(d);
+        }
+    });
     let st = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || st.start_recording_blocking(output_dir, format))
         .await
@@ -270,19 +334,68 @@ pub fn set_sync_config(
     state: State<'_, Arc<DesktopEngineState>>,
     role: String,
     tempo_following: bool,
+    sync_mode: Option<String>,
+    link_enabled: Option<bool>,
 ) -> Result<(), String> {
     let parsed_role =
         SyncRole::from_str_name(&role).ok_or_else(|| format!("invalid sync role '{}'", role))?;
+    let parsed_mode = match sync_mode {
+        Some(m) => {
+            SyncMode::from_str_name(&m).ok_or_else(|| format!("invalid sync mode '{}'", m))?
+        }
+        None => *state.idle_sync_mode.lock().unwrap(),
+    };
     *state.idle_sync_role.lock().unwrap() = parsed_role;
+    *state.idle_sync_mode.lock().unwrap() = parsed_mode;
     *state.idle_sync_tempo_following.lock().unwrap() = tempo_following;
+
     if let Ok(mut guard) = state.active_runtime.lock() {
         if let Some(ref mut rt) = *guard {
             rt.sync_engine.set_role(parsed_role);
+            rt.sync_engine.set_sync_mode(parsed_mode);
             rt.sync_engine.set_tempo_following(tempo_following);
         }
     }
+
+    if let Some(en) = link_enabled {
+        let _ = state.set_ableton_link_enabled(en)?;
+    }
+
+    state.update_preferences(|p| {
+        p.sync_role = parsed_role.as_str().to_string();
+        p.sync_mode = parsed_mode.as_str().to_string();
+        p.sync_tempo_following = tempo_following;
+    });
     let _ = state.refresh_snapshot_now();
     Ok(())
+}
+
+#[tauri::command]
+pub fn set_ableton_link_enabled(
+    state: State<'_, Arc<DesktopEngineState>>,
+    enabled: bool,
+) -> Result<EngineSnapshotDto, String> {
+    state.set_ableton_link_enabled(enabled)
+}
+
+#[tauri::command]
+pub fn handoff_tempo_lead(
+    state: State<'_, Arc<DesktopEngineState>>,
+    action: String,
+) -> Result<EngineSnapshotDto, String> {
+    let take_lead = match action.as_str() {
+        "take" => true,
+        "pass" => false,
+        _ => return Err(format!("invalid handoff action '{}'; expected 'take' or 'pass'", action)),
+    };
+    state.handoff_tempo_lead(take_lead)
+}
+
+#[tauri::command]
+pub fn relock_sync_to_partner(
+    state: State<'_, Arc<DesktopEngineState>>,
+) -> Result<EngineSnapshotDto, String> {
+    Ok(state.relock_sync_to_partner())
 }
 
 #[tauri::command]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import type { EngineSnapshotDto } from "../types/engine";
 import { StereoMeterBar } from "./StereoMeterBar";
 
@@ -28,6 +28,12 @@ export const MasterMixerPanel: React.FC<Props> = ({
   onStopRecording,
 }) => {
   const [recFormat, setRecFormat] = useState<string>(snapshot.recording_format || "wav_float32");
+
+  useEffect(() => {
+    if (snapshot.recording_format) {
+      setRecFormat(snapshot.recording_format);
+    }
+  }, [snapshot.recording_format]);
 
   const recSeconds = (snapshot.recording_frames / 48000).toFixed(1);
 

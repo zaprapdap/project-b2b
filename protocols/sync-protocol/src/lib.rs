@@ -32,6 +32,37 @@ impl SyncRole {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    /// Lock tempo (BPM) smoothly without forcing bar/beat phase jumps. Works at any WAN latency.
+    BpmOnly,
+    /// Lock tempo AND align bar/beat phase via clock-offset projection (best for low-latency / LAN).
+    BpmAndBeatPhase,
+}
+
+impl Default for SyncMode {
+    fn default() -> Self {
+        Self::BpmOnly
+    }
+}
+
+impl SyncMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BpmOnly => "bpm_only",
+            Self::BpmAndBeatPhase => "bpm_and_beat_phase",
+        }
+    }
+
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s {
+            "bpm_only" => Some(Self::BpmOnly),
+            "bpm_and_beat_phase" => Some(Self::BpmAndBeatPhase),
+            _ => None,
+        }
+    }
+}
+
 /// Honest provenance badge describing where BPM/beat information originated (Section 10.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncProvenance {
@@ -143,6 +174,11 @@ pub enum SyncMessage {
         t3_remote_tx_us: u64,
     },
     Timeline(SyncTimelineSnapshot),
+    /// 1-click WAN Tempo Lead handoff (`Master` = sender claims lead; `Follower` = sender passes lead).
+    RoleHandoff {
+        sender_role: SyncRole,
+        handoff_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +231,15 @@ impl SyncMessage {
                 }
                 b.build()
             }
+            Self::RoleHandoff {
+                sender_role,
+                handoff_seq,
+            } => JsonObjectBuilder::new()
+                .u64("v", SYNC_PROTOCOL_VERSION as u64)
+                .str("sync", "role_handoff")
+                .str("sender_role", sender_role.as_str())
+                .u64("handoff_seq", *handoff_seq)
+                .build(),
         };
         val.to_json_string().into_bytes()
     }
@@ -218,18 +263,48 @@ impl SyncMessage {
                 t3_remote_tx_us: v.get("t3").and_then(JsonValue::as_u64).ok_or_else(|| SyncProtocolError("missing t3".into()))?,
             }),
             "timeline" => {
-                let bpm = v.get("bpm").and_then(JsonValue::as_f64).unwrap_or(0.0);
-                let beat_phase = v.get("beat_phase").and_then(JsonValue::as_f64).unwrap_or(0.0);
-                let bar_position = v.get("bar_position").and_then(JsonValue::as_f64);
-                let quantum = v.get("quantum").and_then(JsonValue::as_u64).unwrap_or(4).clamp(1, 16) as u8;
+                let bpm = v
+                    .get("bpm")
+                    .and_then(JsonValue::as_f64)
+                    .filter(|x| x.is_finite() && (0.0..=300.0).contains(x))
+                    .unwrap_or(0.0);
+                let beat_phase = v
+                    .get("beat_phase")
+                    .and_then(JsonValue::as_f64)
+                    .filter(|x| x.is_finite())
+                    .map(|x| x.rem_euclid(1.0))
+                    .unwrap_or(0.0);
+                let quantum = v
+                    .get("quantum")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(4)
+                    .clamp(1, 16) as u8;
+                let bar_position = v
+                    .get("bar_position")
+                    .and_then(JsonValue::as_f64)
+                    .filter(|x| x.is_finite())
+                    .map(|x| x.rem_euclid(quantum as f64));
                 let playback_state = v
                     .get("playback_state")
                     .and_then(JsonValue::as_str)
                     .and_then(PlaybackState::from_str_name)
                     .unwrap_or(PlaybackState::Unknown);
-                let source_timestamp_us = v.get("source_timestamp_us").and_then(JsonValue::as_u64).unwrap_or(0);
-                let clock_quality = v.get("clock_quality").and_then(JsonValue::as_f64).unwrap_or(0.0) as f32;
-                let confidence = v.get("confidence").and_then(JsonValue::as_f64).unwrap_or(0.0) as f32;
+                let source_timestamp_us = v
+                    .get("source_timestamp_us")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0);
+                let clock_quality = v
+                    .get("clock_quality")
+                    .and_then(JsonValue::as_f64)
+                    .filter(|x| x.is_finite())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0) as f32;
+                let confidence = v
+                    .get("confidence")
+                    .and_then(JsonValue::as_f64)
+                    .filter(|x| x.is_finite())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0) as f32;
                 let provenance = v
                     .get("provenance")
                     .and_then(JsonValue::as_str)
@@ -247,6 +322,21 @@ impl SyncMessage {
                     confidence,
                     provenance,
                 }))
+            }
+            "role_handoff" => {
+                let sender_role = v
+                    .get("sender_role")
+                    .and_then(JsonValue::as_str)
+                    .and_then(SyncRole::from_str_name)
+                    .ok_or_else(|| SyncProtocolError("missing or invalid sender_role".into()))?;
+                let handoff_seq = v
+                    .get("handoff_seq")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(1);
+                Ok(Self::RoleHandoff {
+                    sender_role,
+                    handoff_seq,
+                })
             }
             other => Err(SyncProtocolError(format!("unknown sync type '{}'", other))),
         }
@@ -273,5 +363,36 @@ mod tests {
         let raw = tl.to_json_bytes();
         let back = SyncMessage::from_json_bytes(&raw).unwrap();
         assert_eq!(back, tl);
+
+        let handoff = SyncMessage::RoleHandoff {
+            sender_role: SyncRole::Master,
+            handoff_seq: 42,
+        };
+        let hraw = handoff.to_json_bytes();
+        let hback = SyncMessage::from_json_bytes(&hraw).unwrap();
+        assert_eq!(hback, handoff);
+
+        assert_eq!(SyncMode::from_str_name("bpm_only"), Some(SyncMode::BpmOnly));
+        assert_eq!(
+            SyncMode::from_str_name("bpm_and_beat_phase"),
+            Some(SyncMode::BpmAndBeatPhase)
+        );
+
+        // Non-finite floats from a malformed peer are rejected outright at parse time (M7)
+        let non_finite = br#"{"v":1,"sync":"timeline","bpm":1e309,"beat_phase":0.0}"#;
+        assert!(SyncMessage::from_json_bytes(non_finite).is_err());
+
+        // Out-of-range finite floats are clamped/wrapped cleanly so UI never receives invalid values
+        let out_of_range = br#"{"v":1,"sync":"timeline","bpm":9999.0,"beat_phase":-0.25,"bar_position":5.5,"quantum":4,"playback_state":"playing","source_timestamp_us":1,"clock_quality":9.0,"confidence":-2.0,"provenance":"local_link_bridge"}"#;
+        let sanitized = SyncMessage::from_json_bytes(out_of_range).unwrap();
+        if let SyncMessage::Timeline(snap) = sanitized {
+            assert_eq!(snap.bpm, 0.0);
+            assert!((snap.beat_phase - 0.75).abs() < 1e-6);
+            assert_eq!(snap.bar_position, Some(1.5));
+            assert_eq!(snap.clock_quality, 1.0);
+            assert_eq!(snap.confidence, 0.0);
+        } else {
+            panic!("expected Timeline");
+        }
     }
 }

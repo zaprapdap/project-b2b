@@ -6,6 +6,7 @@
 //! communicates only via lock-free atomics, non-blocking snapshots, and async off-thread
 //! session/recording tasks so an unresponsive UI never interrupts live DJ audio.
 
+use crate::preferences::{load_preferences, save_preferences, DesktopPreferences};
 use b2b_audio_capture::{
     diagnose_capture_setup, enumerate_input_devices, CaptureConfig, CaptureError,
     CaptureStreamHandle,
@@ -16,7 +17,7 @@ use b2b_audio_playback::{
     enumerate_output_devices, open_playback_sink, MonitorControls, PlaybackStreamHandle,
 };
 use b2b_audio_protocol::{AudioQualityProfile, StereoMeterSnapshot, INTERNAL_SAMPLE_RATE};
-use b2b_dj_integrations::dj_compatibility_matrix;
+use b2b_dj_integrations::{dj_compatibility_matrix, AbletonLinkBridge, AbletonLinkState};
 use b2b_network_engine::{ConnectionType, NetworkMetrics, TransportState};
 use b2b_node::{
     default_signaling_url, wait_for_peer_joined, wait_for_sdp_answer, B2BPeerRuntime,
@@ -24,7 +25,10 @@ use b2b_node::{
 };
 use b2b_recording_engine::{default_recording_dir, MultitrackRecorder, RecordingFormat};
 use b2b_session_protocol::SignalingMessage;
-use b2b_sync_protocol::{SyncRole, SyncTimelineSnapshot};
+use b2b_sync_engine::LocalLinkDirective;
+use b2b_sync_protocol::{
+    PlaybackState, SyncMode, SyncProvenance, SyncRole, SyncTimelineSnapshot,
+};
 use b2b_telemetry::DiagnosticLog;
 use b2b_virtual_audio::{
     detect_obs_process, evaluate_livestream_status_with_probes, is_b2b_master_device_installed,
@@ -130,6 +134,7 @@ pub struct EngineSnapshotDto {
     pub livestream_label: String,
 
     pub sync_role: String,
+    pub sync_mode: String,
     pub sync_tempo_following: bool,
     pub sync_bpm: f64,
     pub sync_beat_phase: f64,
@@ -137,6 +142,12 @@ pub struct EngineSnapshotDto {
     pub sync_clock_quality: f32,
     pub sync_confidence: f32,
     pub sync_provenance: String,
+
+    pub link_enabled: bool,
+    pub link_peers_connected: u64,
+    pub link_local_bpm: f64,
+    pub link_override_paused: bool,
+    pub link_local_override_bpm: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +181,8 @@ struct LivePlayback {
 }
 
 pub struct DesktopEngineState {
+    pub preferences: Mutex<DesktopPreferences>,
+    pub preferences_io_lock: Mutex<()>,
     pub signaling_url: Mutex<String>,
     pub quality_profile: Mutex<AudioQualityProfile>,
     pub selected_input_id: Mutex<String>,
@@ -177,7 +190,12 @@ pub struct DesktopEngineState {
     pub recording_dir: Mutex<PathBuf>,
     pub recording_format: Mutex<RecordingFormat>,
     pub idle_sync_role: Mutex<SyncRole>,
+    pub idle_sync_mode: Mutex<SyncMode>,
     pub idle_sync_tempo_following: Mutex<bool>,
+
+    // Dedicated off-audio Ableton Link 4.1.1 bridge & cached local Link telemetry
+    pub link_bridge: Option<Arc<AbletonLinkBridge>>,
+    pub link_state_cache: Arc<Mutex<AbletonLinkState>>,
 
     // Atomic mixer & monitoring controls remain live and shared across idle & active sessions
     pub dj1_ctrl: Arc<ChannelControls>,
@@ -276,28 +294,99 @@ impl DesktopEngineState {
         let master_ctrl = idle_mixer.master_controls();
         let monitor_ctrl = MonitorControls::new();
         let log = DiagnosticLog::new(512);
-        let default_sig = default_signaling_url();
-        let default_rec_dir = default_recording_dir();
+
+        // Load remembered local preferences (zero accounts; env B2B_SIGNALING_URL still wins if set)
+        let prefs = load_preferences();
+        let env_sig_override = std::env::var("B2B_SIGNALING_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let resolved_sig = env_sig_override.unwrap_or_else(|| {
+            prefs
+                .signaling_url
+                .as_deref()
+                .filter(|u| b2b_session_manager::parse_ws_url(u).is_ok())
+                .map(|s| s.to_string())
+                .unwrap_or_else(default_signaling_url)
+        });
+        let resolved_profile = AudioQualityProfile::from_str_name(&prefs.quality_profile)
+            .unwrap_or(AudioQualityProfile::Performance);
+        let resolved_rec_fmt = match prefs.recording_format.as_str() {
+            "wav_pcm24" => RecordingFormat::WavPcm24,
+            "flac_24bit" => RecordingFormat::Flac24,
+            _ => RecordingFormat::WavFloat32,
+        };
+        let resolved_rec_dir = prefs
+            .recording_dir
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_recording_dir);
+        let resolved_sync_role =
+            SyncRole::from_str_name(&prefs.sync_role).unwrap_or(SyncRole::Off);
+        let resolved_sync_mode =
+            SyncMode::from_str_name(&prefs.sync_mode).unwrap_or(SyncMode::BpmOnly);
+        let resolved_input = if prefs.selected_input_id.trim().is_empty() {
+            "default".to_string()
+        } else {
+            prefs.selected_input_id.clone()
+        };
+        let resolved_output = if prefs.selected_output_id.trim().is_empty() {
+            "default".to_string()
+        } else {
+            prefs.selected_output_id.clone()
+        };
+
+        let link_bridge = match AbletonLinkBridge::new(120.0) {
+            Ok(bridge) => {
+                if prefs.ableton_link_enabled {
+                    bridge.set_enabled(true);
+                }
+                log.info(
+                    "sync",
+                    format!(
+                        "Native Ableton Link 4.1.1 bridge ready (enabled={})",
+                        prefs.ableton_link_enabled
+                    ),
+                );
+                Some(Arc::new(bridge))
+            }
+            Err(err) => {
+                log.warn("sync", format!("Ableton Link bridge unavailable: {}", err));
+                None
+            }
+        };
+
         log.info(
             "desktop",
             "B2B Connect audio engine initialized (48 kHz f32 stereo)",
         );
 
         let (audio_cmd_tx, audio_cmd_rx) = mpsc::channel::<AudioDeviceCmd>();
+        let resolved_sync_follow = prefs.sync_tempo_following;
         let initial_snap = Self::initial_placeholder_snapshot(
-            AudioQualityProfile::Performance,
-            RecordingFormat::WavFloat32,
+            resolved_profile,
+            resolved_rec_fmt,
+            resolved_sync_role,
+            resolved_sync_mode,
+            resolved_sync_follow,
+            prefs.ableton_link_enabled && link_bridge.is_some(),
         );
 
         let state = Arc::new(Self {
-            signaling_url: Mutex::new(default_sig),
-            quality_profile: Mutex::new(AudioQualityProfile::Performance),
-            selected_input_id: Mutex::new("default".to_string()),
-            selected_output_id: Mutex::new("default".to_string()),
-            recording_dir: Mutex::new(default_rec_dir),
-            recording_format: Mutex::new(RecordingFormat::WavFloat32),
-            idle_sync_role: Mutex::new(SyncRole::Off),
-            idle_sync_tempo_following: Mutex::new(false),
+            preferences: Mutex::new(prefs),
+            preferences_io_lock: Mutex::new(()),
+            signaling_url: Mutex::new(resolved_sig),
+            quality_profile: Mutex::new(resolved_profile),
+            selected_input_id: Mutex::new(resolved_input),
+            selected_output_id: Mutex::new(resolved_output),
+            recording_dir: Mutex::new(resolved_rec_dir),
+            recording_format: Mutex::new(resolved_rec_fmt),
+            idle_sync_role: Mutex::new(resolved_sync_role),
+            idle_sync_mode: Mutex::new(resolved_sync_mode),
+            idle_sync_tempo_following: Mutex::new(resolved_sync_follow),
+            link_bridge,
+            link_state_cache: Arc::new(Mutex::new(AbletonLinkState::default())),
             dj1_ctrl,
             dj2_ctrl,
             master_ctrl,
@@ -347,6 +436,134 @@ impl DesktopEngineState {
                             return;
                         }
                     }
+                }
+            });
+
+        // Dedicated off-audio Ableton Link 4.1.1 worker thread (20 Hz, zero real-time audio coupling!)
+        let link_weak = Arc::downgrade(&state);
+        let _ = thread::Builder::new()
+            .name("b2b-ableton-link".into())
+            .spawn(move || {
+                let mut prev_link_peers: u64 = 0;
+                let mut pending_commit: Option<(f64, bool)> = None;
+
+                loop {
+                    let Some(st) = link_weak.upgrade() else {
+                        break;
+                    };
+                    if !st.running.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    if let Some(ref bridge) = st.link_bridge {
+                        let link_st = bridge.capture_state(4);
+                        if let Ok(mut cache) = st.link_state_cache.lock() {
+                            *cache = link_st;
+                        }
+
+                        let active_peers = if link_st.enabled {
+                            link_st.num_peers
+                        } else {
+                            0
+                        };
+
+                        if link_st.enabled {
+                            // Acquire `active_runtime` strictly non-blocking and drop before any Link commit!
+                            let directive_opt: Option<LocalLinkDirective> =
+                                if let Ok(mut guard) = st.active_runtime.try_lock() {
+                                    if let Some(ref mut rt) = *guard {
+                                        // Flush any deferred commit mark before evaluating (M5)
+                                        if let Some((cbpm, cnudged)) = pending_commit.take() {
+                                            rt.mark_local_link_committed(cbpm, cnudged);
+                                        }
+                                        match rt.sync_engine.role() {
+                                            SyncRole::Master => {
+                                                if link_st.num_peers > 0
+                                                    && (40.0..=260.0).contains(&link_st.bpm)
+                                                {
+                                                    rt.ingest_local_link_timeline(
+                                                        SyncTimelineSnapshot {
+                                                            bpm: link_st.bpm,
+                                                            beat_phase: link_st.beat_phase,
+                                                            bar_position: Some(link_st.bar_phase),
+                                                            quantum: 4,
+                                                            playback_state: PlaybackState::Playing,
+                                                            source_timestamp_us: 0,
+                                                            clock_quality: 1.0,
+                                                            confidence: 0.96,
+                                                            provenance:
+                                                                SyncProvenance::LocalLinkBridge,
+                                                        },
+                                                    );
+                                                }
+                                                None
+                                            }
+                                            SyncRole::Follower => {
+                                                // Only push remote BPM once a local DJ app is actually connected;
+                                                // reset echo/override memory when peer count is 0 or transitions 0 -> >=1 (H1)
+                                                if link_st.num_peers == 0 {
+                                                    rt.reset_local_link_echo_state();
+                                                    None
+                                                } else {
+                                                    if prev_link_peers == 0 {
+                                                        rt.reset_local_link_echo_state();
+                                                    }
+                                                    Some(
+                                                        rt.evaluate_local_link_for_follower(
+                                                            link_st.bpm,
+                                                        ),
+                                                    )
+                                                }
+                                            }
+                                            SyncRole::Off => None,
+                                        }
+                                    } else {
+                                        pending_commit = None;
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+
+                            // Commit remote BPM/phase to native Ableton Link completely off `active_runtime` lock
+                            if let Some(LocalLinkDirective::ApplyRemote {
+                                bpm,
+                                beat_phase,
+                                bar_position,
+                                quantum,
+                                sync_mode,
+                                allow_phase_nudge,
+                            }) = directive_opt
+                            {
+                                // Use beat-only quantum=1 when Master has no bar downbeat (prevents Beat-1 yank — H4)
+                                let (target_phase, phase_quantum) = match bar_position {
+                                    Some(bp) => (bp, quantum),
+                                    None => (beat_phase, 1),
+                                };
+                                let force_phase =
+                                    sync_mode == SyncMode::BpmAndBeatPhase && allow_phase_nudge;
+                                let nudged = bridge.commit_tempo_and_phase(
+                                    bpm,
+                                    target_phase,
+                                    phase_quantum,
+                                    force_phase,
+                                );
+                                if let Ok(mut guard) = st.active_runtime.try_lock() {
+                                    if let Some(ref mut rt) = *guard {
+                                        rt.mark_local_link_committed(bpm, nudged);
+                                    }
+                                } else {
+                                    pending_commit = Some((bpm, nudged));
+                                }
+                            }
+                        } else {
+                            pending_commit = None;
+                        }
+                        prev_link_peers = active_peers;
+                    }
+
+                    drop(st);
+                    thread::sleep(Duration::from_millis(50));
                 }
             });
 
@@ -514,6 +731,10 @@ impl DesktopEngineState {
     fn initial_placeholder_snapshot(
         profile: AudioQualityProfile,
         rec_fmt: RecordingFormat,
+        sync_role: SyncRole,
+        sync_mode: SyncMode,
+        sync_tempo_following: bool,
+        link_enabled: bool,
     ) -> EngineSnapshotDto {
         EngineSnapshotDto {
             session_active: false,
@@ -554,15 +775,119 @@ impl DesktopEngineState {
             livestream_audio_active: false,
             obs_detected: false,
             livestream_label: "Device Unavailable".into(),
-            sync_role: SyncRole::Off.as_str().to_string(),
-            sync_tempo_following: false,
+            sync_role: sync_role.as_str().to_string(),
+            sync_mode: sync_mode.as_str().to_string(),
+            sync_tempo_following,
             sync_bpm: 0.0,
             sync_beat_phase: 0.0,
             sync_bar_position: None,
             sync_clock_quality: 0.0,
             sync_confidence: 0.0,
             sync_provenance: "unavailable".into(),
+            link_enabled,
+            link_peers_connected: 0,
+            link_local_bpm: 0.0,
+            link_override_paused: false,
+            link_local_override_bpm: None,
         }
+    }
+
+    /// Update and atomically persist local preferences (never called on the audio hot path).
+    pub fn update_preferences<F: FnOnce(&mut DesktopPreferences)>(&self, edit: F) {
+        {
+            let mut guard = self.preferences.lock().unwrap();
+            edit(&mut guard);
+        }
+        // Serialize disk writes and always save the latest in-memory snapshot (M6)
+        let _io_guard = self.preferences_io_lock.lock().unwrap();
+        let latest = self.preferences.lock().unwrap().clone();
+        if let Err(err) = save_preferences(&latest) {
+            self.log.warn("settings", err);
+        }
+    }
+
+    pub fn saved_preferences(&self) -> DesktopPreferences {
+        self.preferences.lock().unwrap().clone()
+    }
+
+    pub fn set_ableton_link_enabled(&self, enabled: bool) -> Result<EngineSnapshotDto, String> {
+        let Some(ref bridge) = self.link_bridge else {
+            return Err("Native Ableton Link engine is unavailable on this build.".into());
+        };
+        bridge.set_enabled(enabled);
+        let st = bridge.capture_state(4);
+        if let Ok(mut cache) = self.link_state_cache.lock() {
+            *cache = st;
+        }
+        self.update_preferences(|p| p.ableton_link_enabled = enabled);
+        self.log.info(
+            "sync",
+            format!(
+                "Ableton Link Bridge {} (local peers: {})",
+                if enabled { "ENABLED" } else { "DISABLED" },
+                st.num_peers
+            ),
+        );
+        Ok(self.refresh_snapshot_now())
+    }
+
+    pub fn handoff_tempo_lead(&self, take_lead: bool) -> Result<EngineSnapshotDto, String> {
+        let link_st = self
+            .link_state_cache
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_default();
+        let new_role = {
+            let mut guard = self.active_runtime.lock().unwrap();
+            if let Some(ref mut rt) = *guard {
+                let role = rt.handoff_tempo_lead(take_lead);
+                // Seed fresh local Link tempo immediately when claiming Tempo Lead (H2)
+                if take_lead
+                    && link_st.enabled
+                    && link_st.num_peers > 0
+                    && (40.0..=260.0).contains(&link_st.bpm)
+                {
+                    rt.ingest_local_link_timeline(SyncTimelineSnapshot {
+                        bpm: link_st.bpm,
+                        beat_phase: link_st.beat_phase,
+                        bar_position: Some(link_st.bar_phase),
+                        quantum: 4,
+                        playback_state: PlaybackState::Playing,
+                        source_timestamp_us: 0,
+                        clock_quality: 1.0,
+                        confidence: 0.96,
+                        provenance: SyncProvenance::LocalLinkBridge,
+                    });
+                }
+                role
+            } else if take_lead {
+                SyncRole::Master
+            } else {
+                SyncRole::Follower
+            }
+        };
+        *self.idle_sync_role.lock().unwrap() = new_role;
+        if new_role == SyncRole::Follower {
+            *self.idle_sync_tempo_following.lock().unwrap() = true;
+        }
+        self.update_preferences(|p| {
+            p.sync_role = new_role.as_str().to_string();
+            if new_role == SyncRole::Follower {
+                p.sync_tempo_following = true;
+            }
+        });
+        Ok(self.refresh_snapshot_now())
+    }
+
+    pub fn relock_sync_to_partner(&self) -> EngineSnapshotDto {
+        if let Ok(mut guard) = self.active_runtime.lock() {
+            if let Some(ref mut rt) = *guard {
+                rt.relock_sync_to_partner();
+            }
+        }
+        self.log
+            .info("sync", "Re-locked local Ableton Link tempo to remote partner");
+        self.refresh_snapshot_now()
     }
 
     fn build_runtime_snapshot(&self, rt: &B2BPeerRuntime) -> EngineSnapshotDto {
@@ -570,6 +895,11 @@ impl DesktopEngineState {
         let rec_fmt = *self.recording_format.lock().unwrap();
         let installed = self.b2b_master_installed.load(Ordering::Relaxed);
         let obs = self.obs_detected.load(Ordering::Relaxed);
+        let link_st = self
+            .link_state_cache
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_default();
 
         let net: NetworkMetrics = rt.network_metrics();
         let mix = rt.mixer_meters();
@@ -649,6 +979,7 @@ impl DesktopEngineState {
             obs_detected: ls.obs_process_detected,
             livestream_label: ls.state_label,
             sync_role: rt.sync_engine.role().as_str().to_string(),
+            sync_mode: rt.sync_engine.sync_mode().as_str().to_string(),
             sync_tempo_following: rt.sync_engine.is_tempo_following(),
             sync_bpm: sync.bpm,
             sync_beat_phase: sync.beat_phase,
@@ -656,6 +987,11 @@ impl DesktopEngineState {
             sync_clock_quality: sync.clock_quality,
             sync_confidence: sync.confidence,
             sync_provenance: sync.provenance.as_str().to_string(),
+            link_enabled: link_st.enabled,
+            link_peers_connected: link_st.num_peers,
+            link_local_bpm: link_st.bpm,
+            link_override_paused: rt.sync_engine.is_override_paused(),
+            link_local_override_bpm: rt.sync_engine.local_override_bpm(),
         }
     }
 
@@ -663,9 +999,15 @@ impl DesktopEngineState {
         let profile = *self.quality_profile.lock().unwrap();
         let rec_fmt = *self.recording_format.lock().unwrap();
         let sync_role = *self.idle_sync_role.lock().unwrap();
+        let sync_mode = *self.idle_sync_mode.lock().unwrap();
         let sync_follow = *self.idle_sync_tempo_following.lock().unwrap();
         let installed = self.b2b_master_installed.load(Ordering::Relaxed);
         let obs = self.obs_detected.load(Ordering::Relaxed);
+        let link_st = self
+            .link_state_cache
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_default();
 
         let idle_snap = self.idle_mixer.lock().unwrap().meter_snapshot();
         let shm_stats = self
@@ -681,6 +1023,9 @@ impl DesktopEngineState {
             installed,
             obs,
         );
+
+        // Solo Local Link Soundcheck: expose live BPM & 4-beat bar phase even before a partner joins!
+        let local_link_live = link_st.enabled && link_st.num_peers > 0 && link_st.bpm >= 40.0;
 
         EngineSnapshotDto {
             session_active: false,
@@ -727,13 +1072,31 @@ impl DesktopEngineState {
             obs_detected: ls.obs_process_detected,
             livestream_label: ls.state_label,
             sync_role: sync_role.as_str().to_string(),
+            sync_mode: sync_mode.as_str().to_string(),
             sync_tempo_following: sync_follow,
-            sync_bpm: 0.0,
-            sync_beat_phase: 0.0,
-            sync_bar_position: None,
-            sync_clock_quality: 0.0,
-            sync_confidence: 0.0,
-            sync_provenance: "unavailable".into(),
+            sync_bpm: if local_link_live { link_st.bpm } else { 0.0 },
+            sync_beat_phase: if local_link_live {
+                link_st.beat_phase
+            } else {
+                0.0
+            },
+            sync_bar_position: if local_link_live {
+                Some(link_st.bar_phase)
+            } else {
+                None
+            },
+            sync_clock_quality: if local_link_live { 1.0 } else { 0.0 },
+            sync_confidence: if local_link_live { 0.96 } else { 0.0 },
+            sync_provenance: if local_link_live {
+                SyncProvenance::LocalLinkBridge.as_str().to_string()
+            } else {
+                "unavailable".into()
+            },
+            link_enabled: link_st.enabled,
+            link_peers_connected: link_st.num_peers,
+            link_local_bpm: link_st.bpm,
+            link_override_paused: false,
+            link_local_override_bpm: None,
         }
     }
 
@@ -757,10 +1120,15 @@ impl DesktopEngineState {
     pub fn create_session_blocking(self: &Arc<Self>, dj_name: String) -> Result<EngineSnapshotDto, String> {
         // Tear down any previous session cleanly before hosting a new one
         let _ = self.disconnect_blocking();
+        if !dj_name.trim().is_empty() {
+            let name_copy = dj_name.trim().to_string();
+            self.update_preferences(|p| p.dj_name = name_copy);
+        }
 
         let url = self.signaling_url.lock().unwrap().clone();
         let profile = *self.quality_profile.lock().unwrap();
         let sync_role = *self.idle_sync_role.lock().unwrap();
+        let sync_mode = *self.idle_sync_mode.lock().unwrap();
         let tempo_following = *self.idle_sync_tempo_following.lock().unwrap();
 
         // Transfer single-owner VirtualMasterProducer from idle state into active Host runtime
@@ -772,6 +1140,7 @@ impl DesktopEngineState {
             monitor_ctrl: Arc::clone(&self.monitor_ctrl),
             virtual_master,
             sync_role,
+            sync_mode,
             tempo_following,
             log: self.log.clone(),
         };
@@ -878,10 +1247,15 @@ impl DesktopEngineState {
         dj_name: String,
     ) -> Result<EngineSnapshotDto, String> {
         let _ = self.disconnect_blocking();
+        if !dj_name.trim().is_empty() {
+            let name_copy = dj_name.trim().to_string();
+            self.update_preferences(|p| p.dj_name = name_copy);
+        }
 
         let url = self.signaling_url.lock().unwrap().clone();
         let profile = *self.quality_profile.lock().unwrap();
         let sync_role = *self.idle_sync_role.lock().unwrap();
+        let sync_mode = *self.idle_sync_mode.lock().unwrap();
         let tempo_following = *self.idle_sync_tempo_following.lock().unwrap();
 
         let generation = self.session_generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -897,6 +1271,7 @@ impl DesktopEngineState {
             monitor_ctrl: Arc::clone(&self.monitor_ctrl),
             virtual_master,
             sync_role,
+            sync_mode,
             tempo_following,
             log: self.log.clone(),
         };
@@ -1117,6 +1492,9 @@ impl DesktopEngineState {
 impl Drop for DesktopEngineState {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
+        if let Some(ref bridge) = self.link_bridge {
+            bridge.set_enabled(false);
+        }
         if let Ok(mut guard) = self.active_negotiation_cancel.lock() {
             if let Some(cancel) = guard.take() {
                 cancel.store(true, Ordering::Release);

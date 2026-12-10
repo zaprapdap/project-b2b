@@ -3,10 +3,15 @@
 //!
 //! Explicitly documents honest per-application capabilities:
 //! - Universal audio capture works with ALL DJ software without any adapter.
+//! - Algoriddim djay Pro: native local Ableton Link (macOS & Windows) + universal stereo audio.
 //! - Mixxx (Tier 1): direct MIDI/controller bridge (`mixxx/B2BConnect.scripts.js`).
 //! - VirtualDJ (Tier 2): native OS2L JSON/TCP beat & BPM listener + Ableton Link.
 //! - Traktor Pro (Tier 2): MIDI Clock 24 PPQN receiver + Ableton Link.
 //! - Rekordbox / Serato DJ Pro (Tier 2/3): local Ableton Link bridge or real-time audio BPM analysis.
+
+pub mod ableton_link;
+
+pub use ableton_link::{AbletonLinkBridge, AbletonLinkState};
 
 use b2b_session_protocol::json::{parse_json, JsonValue};
 use b2b_sync_engine::AudioBpmDetector;
@@ -17,6 +22,7 @@ use std::net::{SocketAddr, UdpSocket};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DjSoftwareKind {
     UniversalAudio,
+    DjayPro,
     Mixxx,
     Rekordbox,
     SeratoDjPro,
@@ -40,34 +46,14 @@ pub struct DjCompatibilityInfo {
 pub fn dj_compatibility_matrix() -> Vec<DjCompatibilityInfo> {
     vec![
         DjCompatibilityInfo {
-            software: DjSoftwareKind::Mixxx,
-            display_name: "Mixxx",
+            software: DjSoftwareKind::DjayPro,
+            display_name: "Algoriddim djay Pro",
             universal_audio_supported: true,
-            direct_bpm_api: true,
-            direct_beat_phase_api: true,
-            supports_ableton_link_local: false,
-            supports_midi_clock: true,
-            honest_notes: "Primary open-source integration target. Install bundled B2BConnect.scripts.js preset in Mixxx for direct BPM, beat phase, and deck transport telemetry.",
-        },
-        DjCompatibilityInfo {
-            software: DjSoftwareKind::VirtualDj,
-            display_name: "VirtualDJ",
-            universal_audio_supported: true,
-            direct_bpm_api: true,
-            direct_beat_phase_api: true,
-            supports_ableton_link_local: true,
-            supports_midi_clock: true,
-            honest_notes: "Direct read-only BPM & beat/bar phase via VirtualDJ's built-in OS2L protocol; optional local Ableton Link for tempo following.",
-        },
-        DjCompatibilityInfo {
-            software: DjSoftwareKind::TraktorPro,
-            display_name: "Traktor Pro",
-            universal_audio_supported: true,
-            direct_bpm_api: true,
+            direct_bpm_api: false,
             direct_beat_phase_api: false,
             supports_ableton_link_local: true,
-            supports_midi_clock: true,
-            honest_notes: "Supports local Ableton Link (tempo + phase) and MIDI Clock send (24 PPQN BPM). No direct external remote deck API.",
+            supports_midi_clock: false,
+            honest_notes: "Universal audio via controller Master loopback or OS shared audio (keep Split Output OFF for true stereo and zero cue bleed). Full BPM & beat-phase sync via built-in Ableton Link on macOS & Windows (enable Ableton Link in Main Volume/Settings AND turn Deck SYNC ON). No public external REST/OSC API.",
         },
         DjCompatibilityInfo {
             software: DjSoftwareKind::Rekordbox,
@@ -88,6 +74,36 @@ pub fn dj_compatibility_matrix() -> Vec<DjCompatibilityInfo> {
             supports_ableton_link_local: true,
             supports_midi_clock: false,
             honest_notes: "Universal audio via 'Make Audio Available to Other Applications' or hardware loopback. No software MIDI Clock or public deck API; supports local Ableton Link or audio BPM analysis.",
+        },
+        DjCompatibilityInfo {
+            software: DjSoftwareKind::TraktorPro,
+            display_name: "Traktor Pro",
+            universal_audio_supported: true,
+            direct_bpm_api: true,
+            direct_beat_phase_api: false,
+            supports_ableton_link_local: true,
+            supports_midi_clock: true,
+            honest_notes: "Supports local Ableton Link (tempo + phase) and MIDI Clock send (24 PPQN BPM). No direct external remote deck API.",
+        },
+        DjCompatibilityInfo {
+            software: DjSoftwareKind::VirtualDj,
+            display_name: "VirtualDJ",
+            universal_audio_supported: true,
+            direct_bpm_api: true,
+            direct_beat_phase_api: true,
+            supports_ableton_link_local: true,
+            supports_midi_clock: true,
+            honest_notes: "Direct read-only BPM & beat/bar phase via VirtualDJ's built-in OS2L protocol; built-in local Ableton Link for tempo following.",
+        },
+        DjCompatibilityInfo {
+            software: DjSoftwareKind::Mixxx,
+            display_name: "Mixxx",
+            universal_audio_supported: true,
+            direct_bpm_api: true,
+            direct_beat_phase_api: true,
+            supports_ableton_link_local: false,
+            supports_midi_clock: true,
+            honest_notes: "Primary open-source integration target. Install bundled B2BConnect.scripts.js preset in Mixxx for direct BPM, beat phase, and deck transport telemetry.",
         },
     ]
 }

@@ -3,6 +3,7 @@ import React, { useState } from "react";
 import type {
   DeviceInventoryDto,
   DiagnosticDto,
+  DjAppPresetId,
   DriverInstallerStatusDto,
   EngineSnapshotDto,
 } from "../types/engine";
@@ -16,12 +17,15 @@ interface Props {
   driverBusy: boolean;
   selectedInput: string;
   selectedOutput: string;
+  preferredDjApp: DjAppPresetId;
+  onSelectDjApp: (appId: DjAppPresetId) => void;
   onSelectDevices: (inputId: string, outputId: string) => void;
   onSetRemoteMonitorGain: (gainDb: number) => void;
   onSetProfile: (profile: string) => void;
   onRunDiagnostics: () => void;
   onDriverAction: (action: "install" | "repair" | "uninstall") => void;
   onRefreshDriverStatus: () => void;
+  onGoToSync: () => void;
 }
 
 const STEPS = [
@@ -33,6 +37,98 @@ const STEPS = [
   "6. OBS Studio Check",
 ];
 
+const DJ_APP_PILLS: { id: DjAppPresetId; label: string }[] = [
+  { id: "djay_pro", label: "djay Pro" },
+  { id: "rekordbox", label: "Rekordbox" },
+  { id: "serato", label: "Serato DJ Pro" },
+  { id: "traktor", label: "Traktor Pro" },
+  { id: "virtualdj", label: "VirtualDJ" },
+  { id: "mixxx", label: "Mixxx" },
+  { id: "other", label: "Hardware / Other" },
+];
+
+function getAudioRoutingGuide(appId: DjAppPresetId, platform: string): {
+  title: string;
+  bullets: string[];
+} {
+  const isWin = platform === "windows";
+  const isMac = platform === "macos";
+  switch (appId) {
+    case "djay_pro":
+      return isWin
+        ? {
+            title: "Algoriddim djay Pro (Windows) Audio Routing",
+            bullets: [
+              "Best: pick your controller's USB Master/Rec loopback capture input below — OR route djay Pro Main Output to a shared 48 kHz Windows device and pick its [WASAPI Loopback] input.",
+              "CRITICAL: Keep Split Output OFF in djay Pro Audio Setup so your partner & OBS receive true 48 kHz stereo and never hear your headphone Pre-Cue.",
+            ],
+          }
+        : isMac
+          ? {
+              title: "Algoriddim djay Pro (macOS) Audio Routing",
+              bullets: [
+                "In djay Pro -> Settings (⌘,) -> Devices -> Audio Setup, set Main Output to your controller/loopback and Pre-Cueing to controller headphones (Ch 3–4).",
+                "CRITICAL: Keep Split Output OFF so Master stays true 48 kHz stereo and headphone cue never leaks to your partner or OBS.",
+              ],
+            }
+          : {
+              title: "Algoriddim djay Pro (macOS / Windows) Audio Routing",
+              bullets: [
+                "djay Pro runs natively on macOS and Windows. Route Main Output to your controller/loopback and Pre-Cueing to headphones.",
+                "CRITICAL: Keep Split Output OFF so Master stays true 48 kHz stereo with zero headphone cue bleed.",
+              ],
+            };
+    case "rekordbox":
+      return {
+        title: "Rekordbox Audio Routing",
+        bullets: [
+          "In Rekordbox Preferences -> Audio, enable PC Master Out (or pick your controller's USB Master/Rec capture bus below).",
+          "Keep sample rate at 48,000 Hz to match B2B Connect's internal 48 kHz stereo pipeline.",
+        ],
+      };
+    case "serato":
+      return {
+        title: "Serato DJ Pro Audio Routing",
+        bullets: [
+          "Open Serato Settings -> Audio and enable 'Make Audio Available to Other Applications' (or capture your controller/interface hardware loopback).",
+          "Select that stereo Master input below and keep headphones routed only to your controller's Cue output.",
+        ],
+      };
+    case "traktor":
+      return {
+        title: "Traktor Pro Audio Routing",
+        bullets: [
+          "Route Traktor Output Master to your interface loopback or shared system output (48 kHz) while keeping Output Monitor on your headphones.",
+          "Pick the matching stereo capture or loopback device below.",
+        ],
+      };
+    case "virtualdj":
+      return {
+        title: "VirtualDJ Audio Routing",
+        bullets: [
+          "In VirtualDJ Settings -> Audio, send Master to your controller/shared 48 kHz output and Headphones to your cue channels.",
+          "Select the controller loopback or WASAPI/Core Audio Master capture below.",
+        ],
+      };
+    case "mixxx":
+      return {
+        title: "Mixxx Audio Routing",
+        bullets: [
+          "In Mixxx Preferences -> Sound Hardware, set Sample Rate to 48000 Hz and route Master to your capture/loopback device.",
+          "Select the matching stereo input below (optional: install B2BConnect.scripts.js for direct Mixxx BPM telemetry).",
+        ],
+      };
+    default:
+      return {
+        title: "Hardware Mixer / CDJs / Other DJ Software",
+        bullets: [
+          "Connect your mixer's Booth/Rec Out (stereo) to a USB audio interface line-in and select that stereo input below.",
+          "Check Step 3 to confirm clean Left/Right stereo meters with zero red clip LEDs.",
+        ],
+      };
+  }
+}
+
 export const AudioWizard: React.FC<Props> = ({
   snapshot,
   devices,
@@ -41,14 +137,19 @@ export const AudioWizard: React.FC<Props> = ({
   driverBusy,
   selectedInput,
   selectedOutput,
+  preferredDjApp,
+  onSelectDjApp,
   onSelectDevices,
   onSetRemoteMonitorGain,
   onSetProfile,
   onRunDiagnostics,
   onDriverAction,
   onRefreshDriverStatus,
+  onGoToSync,
 }) => {
   const [step, setStep] = useState<number>(0);
+  const platform = driverStatus?.platform ?? "macos";
+  const routingGuide = getAudioRoutingGuide(preferredDjApp, platform);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -69,10 +170,30 @@ export const AudioWizard: React.FC<Props> = ({
 
         {step === 0 && (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <p style={{ color: "var(--text-secondary)" }}>
-              Select the audio source carrying your DJ software&apos;s Master Output (hardware
-              interface input, WASAPI loopback, Core Audio tap, or DJ controller master bus).
-            </p>
+            <div>
+              <span className="field-label">Which DJ software are you using? (Quick routing tip)</span>
+              <div className="wizard-steps" style={{ marginBottom: 10 }}>
+                {DJ_APP_PILLS.map((app) => (
+                  <button
+                    key={app.id}
+                    type="button"
+                    className={`wizard-pill ${preferredDjApp === app.id ? "active" : ""}`}
+                    onClick={() => onSelectDjApp(app.id)}
+                  >
+                    {app.label}
+                  </button>
+                ))}
+              </div>
+              <div className="app-guide-card">
+                <h3>{routingGuide.title}</h3>
+                <ul>
+                  {routingGuide.bullets.map((b, i) => (
+                    <li key={i}>{b}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+
             <div>
               <label className="field-label" htmlFor="dj-input-select">
                 DJ Software Output / Capture Device
@@ -144,8 +265,9 @@ export const AudioWizard: React.FC<Props> = ({
         {step === 2 && (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <p style={{ color: "var(--text-secondary)" }}>
-              Play a track in your DJ software (Rekordbox, Serato, Traktor, VirtualDJ, or Mixxx)
-              and confirm both Left and Right bars respond cleanly without hitting red clip LEDs.
+              Play a track in your DJ software (Algoriddim djay Pro, Rekordbox, Serato, Traktor,
+              VirtualDJ, or Mixxx) and confirm both Left and Right bars respond cleanly without
+              hitting red clip LEDs.
             </p>
             <StereoMeterBar meter={snapshot.dj1_meter} />
             <div className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
@@ -259,7 +381,7 @@ export const AudioWizard: React.FC<Props> = ({
         )}
 
         {step === 5 && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <p style={{ color: "var(--text-secondary)" }}>
               Connect your combined B2B Master mix to OBS Studio (no OBS plugin required):
             </p>
@@ -269,8 +391,13 @@ export const AudioWizard: React.FC<Props> = ({
               <li>Select <strong>B2B Master</strong> as the Device.</li>
               <li>Confirm OBS&apos;s audio mixer bar moves in sync with B2B Connect&apos;s Master Meter.</li>
             </ol>
-            <div className="pill" style={{ alignSelf: "flex-start" }}>
-              Livestream Status: {snapshot.livestream_label}
+            <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+              <div className="pill">
+                Livestream Status: {snapshot.livestream_label}
+              </div>
+              <button type="button" className="btn primary" onClick={onGoToSync}>
+                Optional: Set Up Ableton Link BPM Sync -&gt;
+              </button>
             </div>
           </div>
         )}

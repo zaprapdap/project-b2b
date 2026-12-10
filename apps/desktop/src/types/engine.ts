@@ -52,6 +52,21 @@ export interface DriverInstallerStatusDto {
   message: string;
 }
 
+export interface DesktopPreferencesDto {
+  signaling_url: string | null;
+  dj_name: string;
+  preferred_dj_app: string;
+  selected_input_id: string;
+  selected_output_id: string;
+  quality_profile: string;
+  recording_dir: string | null;
+  recording_format: string;
+  ableton_link_enabled: boolean;
+  sync_role: string;
+  sync_mode: string;
+  sync_tempo_following: boolean;
+}
+
 export interface EngineSnapshotDto {
   session_active: boolean;
   room_code: string | null;
@@ -98,6 +113,7 @@ export interface EngineSnapshotDto {
   livestream_label: string;
 
   sync_role: string;
+  sync_mode: string;
   sync_tempo_following: boolean;
   sync_bpm: number;
   sync_beat_phase: number;
@@ -105,6 +121,21 @@ export interface EngineSnapshotDto {
   sync_clock_quality: number;
   sync_confidence: number;
   sync_provenance: string;
+
+  link_enabled: boolean;
+  link_peers_connected: number;
+  link_local_bpm: number;
+  link_override_paused: boolean;
+  link_local_override_bpm: number | null;
 }
+
+export type DjAppPresetId =
+  | "djay_pro"
+  | "rekordbox"
+  | "serato"
+  | "traktor"
+  | "virtualdj"
+  | "mixxx"
+  | "other";
 
 export type NavTab = "session" | "audio" | "mixer" | "sync" | "settings";

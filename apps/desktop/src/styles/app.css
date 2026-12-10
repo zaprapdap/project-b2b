@@ -83,6 +83,7 @@ body {
   border-radius: 999px;
   font-size: 12px;
   font-weight: 600;
+  color: var(--text-primary);
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   font-variant-numeric: tabular-nums;
@@ -327,12 +328,129 @@ body {
   border-radius: 50%;
   background: var(--bg-elevated);
   border: 2px solid var(--border);
+  transition: background-color 60ms linear, box-shadow 60ms linear;
+}
+
+.beat-dot.downbeat {
+  border-color: rgba(0, 217, 163, 0.55);
 }
 
 .beat-dot.lit {
-  background: var(--accent);
+  background: #d8f8ee;
   border-color: var(--accent);
-  box-shadow: 0 0 12px var(--accent);
+  box-shadow: 0 0 10px rgba(0, 217, 163, 0.55);
+}
+
+.beat-dot.downbeat.lit {
+  background: var(--accent);
+  border-color: #9effe6;
+  box-shadow: 0 0 16px var(--accent);
+}
+
+.phase-sweep-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: #090b0f;
+  border: 1px solid var(--border);
+  overflow: hidden;
+  margin-top: 6px;
+}
+
+.phase-sweep-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent) 0%, #6ee7c8 100%);
+  transition: width 70ms linear;
+}
+
+.segmented-group {
+  display: inline-flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pill-btn {
+  cursor: pointer;
+}
+
+.pill-btn:hover {
+  border-color: var(--accent);
+}
+
+.coach-bar {
+  padding: 10px 13px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.coach-bar.tight {
+  border-color: rgba(0, 217, 163, 0.45);
+  background: rgba(0, 217, 163, 0.08);
+  color: #a7f3d0;
+}
+
+.coach-bar.moderate {
+  border-color: rgba(59, 130, 246, 0.4);
+  background: rgba(59, 130, 246, 0.09);
+  color: #cbd5e1;
+}
+
+.coach-bar.high {
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.11);
+  color: #fcd34d;
+}
+
+.app-guide-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.app-guide-card h3 {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.app-guide-card ol,
+.app-guide-card ul {
+  padding-left: 18px;
+  display: grid;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.app-guide-card strong {
+  color: var(--text-primary);
+}
+
+.compat-details {
+  margin-top: 14px;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.compat-details summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  user-select: none;
+  margin-bottom: 10px;
+}
+
+.compat-details summary:hover {
+  color: var(--accent);
 }
 
 .compat-table {
