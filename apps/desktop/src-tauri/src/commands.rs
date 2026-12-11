@@ -248,7 +248,7 @@ pub async fn disconnect_session(
     let st = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || st.disconnect_blocking())
         .await
-        .map_err(|e| format!("disconnect worker failed: {}", e))?
+        .map_err(|e| format!("disconnect worker failed: {}", e))
 }
 
 #[tauri::command]

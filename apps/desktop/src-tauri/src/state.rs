@@ -236,6 +236,7 @@ struct LiveBroadcast {
     master_tx: RingProducer<f32>,
 }
 
+#[allow(dead_code)]
 enum RetiredAudioHandle {
     Capture(LiveCapture),
     Playback(LivePlayback),
