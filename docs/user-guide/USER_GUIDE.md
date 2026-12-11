@@ -4,13 +4,13 @@
 
 Welcome to **B2B Connect** — the free, open-source virtual cable connecting two remote DJ booths over the Internet.
 
-You keep using your existing DJ software, controller, audio interface, and headphones. B2B Connect handles encrypted audio transport, master mixing, OBS livestream output (**B2B Master**), and 3-track recording.
+You keep using your existing DJ software, controller, audio interface, and headphones. B2B Connect handles encrypted audio transport, master mixing, 3-mode local booth monitoring, OBS livestream output (**Master Broadcast Output** on Windows / native **B2B Master** Core Audio device on macOS), and 3-track recording.
 
 ---
 
 ## 1. Quick Start (5 Minutes)
 
-1. **Install B2B Connect** and the **B2B Master** virtual audio device (see [INSTALLATION.md](../installation/INSTALLATION.md)).
+1. **Install B2B Connect** (see [INSTALLATION.md](../installation/INSTALLATION.md)). On **Windows**, no custom driver is needed (Secure Boot stays ON — optionally install free signed VB-Cable in Step 5 for dedicated OBS routing). On **macOS**, install the user-space **B2B Master** Core Audio HAL plug-in.
 2. **Plug in wired Ethernet** if possible. Wi-Fi works, but wired Ethernet dramatically reduces audio jitter and latency.
 3. Open **B2B Connect** -> **2. Audio & Wizard**:
    - Step 1: Pick the audio source carrying your DJ software's Master Output.
@@ -50,18 +50,31 @@ B2B Connect includes a native **Ableton Link 4.1.1** bridge so DJs on **differen
 
 ---
 
-## 3. Livestreaming with OBS Studio (Zero Plugins Required)
+## 3. Local Booth Monitoring & Livestreaming with OBS Studio (Zero Plugins Required)
 
-B2B Connect creates a combined stereo mix in the **Master Mixer** and exposes it to your operating system as **`B2B Master`**.
+### 3.1 Choosing What You Hear Locally (Booth Monitor)
+Open **3. Master Mixer** (or **2. Audio & Wizard -> Step 2**) to switch what plays into your local headphones/speakers at any time—**without ever altering OBS or your 3-track recording**:
 
-1. Connect both DJs in B2B Connect (Host operates the Master Mixer).
-2. Open **OBS Studio** -> **Settings -> Audio** -> confirm **Sample Rate** is **48 kHz** and **Channels** is **Stereo**.
-3. In your OBS Scene -> **Sources** -> click **`+`** -> **Audio Input Capture**.
-4. Select **`B2B Master`** as the device.
-5. Check B2B Connect's **Master Mixer**:
-   - Balance **DJ 1** and **DJ 2** faders so transitions stay clean.
-   - Enable the **Limiter** toggle (`-0.3 dBFS` ceiling) if you want transparent protection against clipping when two hot tracks overlap.
-6. Confirm OBS's audio meter moves in sync with B2B Connect's Master Meter, then click **Start Streaming**!
+- **Partner Only *(Default)*:** Hear only your remote partner (zero echo when cueing directly on your DJ controller headphones).
+- **Master Mix:** Hear the exact post-fader, post-limiter combined Master Bus (DJ 1 + DJ 2). Great for **solo pre-stream soundchecks** and hearing exactly what your livestream audience hears!
+- **Custom Mix:** Independently toggle and level **Hear Remote Partner** and **Hear My Local Booth**.
+- **Automatic Feedback-Loop Guard:** If your DJ Audio Input uses `[WASAPI Loopback]` on the same output device as your Local Monitor, B2B Connect automatically blocks local/master passthrough to protect your ears from howling feedback and guides you to select separate headphones.
+
+### 3.2 Connecting B2B Connect to OBS Studio
+
+#### On Windows 10 & 11 (Zero Unsigned Drivers — Secure Boot Stays ON)
+1. Open **2. Audio & Wizard -> Step 5 (Broadcast Output)**.
+2. Choose your preferred OBS path:
+   - **Recommended (Cleanest Separation — OBS, Audacity, Reaper):** Install the free, Microsoft-signed **VB-Cable** (`https://vb-audio.com/Cable/`) and click **Refresh & Auto-Detect** so B2B Connect sends its Master Broadcast Output to **`CABLE Input (VB-Audio Virtual Cable)`**. In OBS Studio, add **Audio Input Capture** -> **`CABLE Output (VB-Audio Virtual Cable)`**.
+   - **Zero Extra Installs (OBS 28+):** Pick any spare playback output (such as monitor HDMI audio) and select it in OBS **Audio Output Capture**, **or** leave Broadcast Output **Off**, switch Booth Monitor to **Master Mix**, and add OBS **Application Audio Capture (BETA)** targeting **`B2B Connect`**.
+3. Open **OBS Studio -> Settings -> Audio** and confirm **Sample Rate** is **48 kHz** (Stereo).
+4. Click **`Test OBS Feed (2s L/R)`** in Step 5, Step 6, or Master Mixer to play a soft `-12 dBFS` Left -> Right stereo pulse and confirm OBS's mixer bounces cleanly before going live!
+
+#### On macOS (Native User-Space `B2B Master` Core Audio Plug-In)
+1. Install **`B2B Master`** (`B2BMaster-macOS.pkg` or `B2BMaster.driver`, runs in user space — no kernel extension required).
+2. Open **OBS Studio -> Settings -> Audio** -> confirm **48 kHz Stereo**.
+3. In **Sources**, click **`+`** -> **Audio Input Capture** -> select **`B2B Master`**.
+4. Click **`Test OBS Feed (2s L/R)`** (or play a track) to confirm OBS matches B2B Connect's Master Meter, then click **Start Streaming**!
 
 ---
 

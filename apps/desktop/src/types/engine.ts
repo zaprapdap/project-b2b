@@ -52,12 +52,31 @@ export interface DriverInstallerStatusDto {
   message: string;
 }
 
+export type MonitorMode = "partner_only" | "master_mix" | "custom_mix";
+
+export interface MonitorConfigPatch {
+  mode?: MonitorMode;
+  remoteGainDb?: number;
+  localGainDb?: number;
+  masterGainDb?: number;
+  hearRemote?: boolean;
+  hearLocal?: boolean;
+  muted?: boolean;
+}
+
 export interface DesktopPreferencesDto {
   signaling_url: string | null;
   dj_name: string;
   preferred_dj_app: string;
   selected_input_id: string;
   selected_output_id: string;
+  selected_broadcast_output_id: string;
+  monitor_mode: string;
+  monitor_remote_gain_db: number;
+  monitor_local_gain_db: number;
+  monitor_master_gain_db: number;
+  monitor_hear_remote: boolean;
+  monitor_hear_local: boolean;
   quality_profile: string;
   recording_dir: string | null;
   recording_format: string;
@@ -101,12 +120,30 @@ export interface EngineSnapshotDto {
   limiter_gr_db: number;
   master_meter: MeterDto;
 
+  monitor_mode: string;
   remote_monitor_gain_db: number;
+  local_monitor_gain_db: number;
+  master_monitor_gain_db: number;
+  monitor_hear_remote: boolean;
+  monitor_hear_local: boolean;
+  monitor_muted: boolean;
+  monitor_feedback_blocked: boolean;
+  monitor_loopback_conflict: boolean;
+
   recording_active: boolean;
   recording_format: string;
   recording_frames: number;
 
   b2b_master_installed: boolean;
+  broadcast_output_id: string;
+  broadcast_output_name: string;
+  broadcast_output_kind: string;
+  broadcast_obs_source_hint: string;
+  broadcast_output_active: boolean;
+  broadcast_same_as_monitor: boolean;
+  broadcast_feedback_blocked: boolean;
+  broadcast_test_tone_active: boolean;
+  virtual_cable_detected_name: string | null;
   livestream_device_ready: boolean;
   livestream_audio_active: boolean;
   obs_detected: boolean;

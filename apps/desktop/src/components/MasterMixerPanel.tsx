@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import React, { useEffect, useState } from "react";
-import type { EngineSnapshotDto } from "../types/engine";
+import type { EngineSnapshotDto, MonitorConfigPatch } from "../types/engine";
+import { BoothMonitorCard } from "./BoothMonitorCard";
 import { StereoMeterBar } from "./StereoMeterBar";
 
 interface Props {
   snapshot: EngineSnapshotDto;
+  platform: string;
+  monitorOutputLabel: string;
   onSetChannel: (
     idx: number,
     patch: { gainDb?: number; muted?: boolean; solo?: boolean }
@@ -14,18 +17,28 @@ interface Props {
     muted?: boolean;
     limiterEnabled?: boolean;
   }) => void;
+  onSetMonitorConfig: (patch: MonitorConfigPatch) => void;
   onClearClips: () => void;
   onStartRecording: (format: string) => void;
   onStopRecording: () => void;
+  onTriggerTestTone: () => void;
+  onChangeMonitorOutput: () => void;
+  onChangeBroadcastOutput: () => void;
 }
 
 export const MasterMixerPanel: React.FC<Props> = ({
   snapshot,
+  platform,
+  monitorOutputLabel,
   onSetChannel,
   onSetMaster,
+  onSetMonitorConfig,
   onClearClips,
   onStartRecording,
   onStopRecording,
+  onTriggerTestTone,
+  onChangeMonitorOutput,
+  onChangeBroadcastOutput,
 }) => {
   const [recFormat, setRecFormat] = useState<string>(snapshot.recording_format || "wav_float32");
 
@@ -36,6 +49,30 @@ export const MasterMixerPanel: React.FC<Props> = ({
   }, [snapshot.recording_format]);
 
   const recSeconds = (snapshot.recording_frames / 48000).toFixed(1);
+  const isMac = platform === "macos";
+  const usingPlaybackBroadcast = snapshot.broadcast_output_kind !== "none";
+
+  const activeDestinationLabel = usingPlaybackBroadcast
+    ? snapshot.broadcast_output_name
+    : isMac
+      ? "B2B Master (Core Audio HAL)"
+      : "Off (OBS App Capture / 3-Track Recording)";
+
+  const obsSourceLabel = usingPlaybackBroadcast
+    ? snapshot.broadcast_obs_source_hint
+    : isMac
+      ? "B2B Master"
+      : "B2B Connect (Application Audio Capture)";
+
+  const broadcastPillClass = snapshot.broadcast_feedback_blocked
+    ? "pill rec"
+    : snapshot.livestream_audio_active
+      ? "pill ok"
+      : snapshot.livestream_device_ready
+        ? "pill"
+        : (platform === "" || platform === "windows") && !usingPlaybackBroadcast
+          ? "pill"
+          : "pill warn";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -118,7 +155,7 @@ export const MasterMixerPanel: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Master Bus -> B2B Master Virtual Audio Device */}
+        {/* Master Bus -> Master Broadcast Output / B2B Master */}
         <div className="mixer-strip master">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <strong>B2B MASTER BUS</strong>
@@ -174,20 +211,62 @@ export const MasterMixerPanel: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Livestream B2B Master Status + Explicit 3-Track Recording Controls */}
+      {/* Dedicated 3-Mode Local Booth Monitor Card (live-synced with Audio Wizard Step 2) */}
+      <BoothMonitorCard
+        snapshot={snapshot}
+        monitorOutputLabel={monitorOutputLabel}
+        onSetMonitorConfig={onSetMonitorConfig}
+        onChangeOutput={onChangeMonitorOutput}
+      />
+
+      {/* Master Broadcast Output + Explicit 3-Track Recording Controls */}
       <div className="grid-2">
         <div className="card">
-          <h2>B2B Master Livestream Output</h2>
+          <h2>Master Broadcast Output (OBS / Stream)</h2>
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div className={snapshot.livestream_audio_active ? "pill ok" : "pill warn"}>
-              {snapshot.livestream_label}
-            </div>
+            <div className={broadcastPillClass}>{snapshot.livestream_label}</div>
             <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-              Output Device: <strong className="mono">B2B Master</strong> (48 kHz 32-bit Float Stereo)
+              Destination: <strong className="mono">{activeDestinationLabel}</strong> (48 kHz Stereo)
             </div>
             <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-              OBS Process Detected: {snapshot.obs_detected ? "Yes" : "No"} • Virtual Driver
-              Installed: {snapshot.b2b_master_installed ? "Yes" : "Not detected"}
+              OBS Studio: {snapshot.obs_detected ? "Detected" : "Not running"} • OBS Source:{" "}
+              <strong className="mono">{obsSourceLabel}</strong>
+            </div>
+
+            {snapshot.broadcast_feedback_blocked && (
+              <div className="error-banner" style={{ fontSize: 12 }}>
+                Broadcast output paused to block a loopback feedback loop (same device as DJ capture
+                input). Pick VB-Cable or a separate output in Step 5.
+              </div>
+            )}
+
+            {!snapshot.broadcast_feedback_blocked && snapshot.broadcast_same_as_monitor && (
+              <div className="warn-banner" style={{ fontSize: 12 }}>
+                Broadcast Output and Local Booth Monitor are set to the same playback device. Pick
+                VB-Cable (<code>CABLE Input</code>) or a separate output to avoid double headphone
+                volume.
+              </div>
+            )}
+
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
+              <button type="button" className="btn" onClick={onChangeBroadcastOutput}>
+                Change Broadcast Output...
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={snapshot.session_active || snapshot.broadcast_test_tone_active}
+                title={
+                  snapshot.session_active
+                    ? "Disabled while live session is active"
+                    : "Plays a soft -12 dBFS Left -> Right check pulse into OBS & Master Meter"
+                }
+                onClick={onTriggerTestTone}
+              >
+                {snapshot.broadcast_test_tone_active
+                  ? "Playing L -> R Pulse..."
+                  : "Test OBS Feed (2s L/R)"}
+              </button>
             </div>
           </div>
         </div>
@@ -199,7 +278,7 @@ export const MasterMixerPanel: React.FC<Props> = ({
               Records Track 1 (DJ 1), Track 2 (DJ 2), and Track 3 (Combined Master) on a common
               48 kHz timeline with crash-safe header flushing. Recording never starts automatically.
             </div>
-            <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+            <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
               <select
                 className="select"
                 value={recFormat}

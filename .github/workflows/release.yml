@@ -11,8 +11,26 @@ permissions:
   contents: write
 
 jobs:
+  prepare-release:
+    name: Create or Verify GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Ensure GitHub Release exists for tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "B2B Connect $GITHUB_REF_NAME" \
+              --generate-notes
+          fi
+
   build-linux-binaries:
     name: Package Linux Server & CLI Binaries
+    needs: [prepare-release]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -32,9 +50,15 @@ jobs:
         with:
           name: b2b-connect-linux-x86_64
           path: dist-release/b2b-connect-linux-x86_64.tar.gz
+      - name: Attach Linux archive to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$GITHUB_REF_NAME" dist-release/b2b-connect-linux-x86_64.tar.gz --clobber
 
   build-macos-bundle:
     name: Package macOS Desktop App & Universal B2BMaster.driver
+    needs: [prepare-release]
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -68,9 +92,15 @@ jobs:
             B2BMaster-driver-macos-universal.tar.gz
             apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
             apps/desktop/src-tauri/target/release/bundle/macos/*.app
+      - name: Attach macOS installers to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$GITHUB_REF_NAME" B2BMaster-driver-macos-universal.tar.gz apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg --clobber
 
   build-windows-bundle:
-    name: Package Windows Desktop App & Bridge
+    name: Package Windows Desktop App (Zero-Driver NSIS .exe)
+    needs: [prepare-release]
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -100,31 +130,12 @@ jobs:
           echo "$opensslRoot" | Out-File -FilePath $env:GITHUB_PATH -Append
           vcpkg install opus:x64-windows libflac:x64-windows
           echo "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-      - name: Build Windows Virtual Audio Bridge & 1-Click Driver Setup (.exe)
-        shell: cmd
-        run: |
-          cl /nologo /W3 /O2 /I drivers\shared /I drivers\windows\driver drivers\windows\bridge\b2b_win_bridge.c /Fe:b2b_win_bridge.exe /link /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup
-          cl /nologo /W4 /WX /O2 /utf-8 drivers\windows\installer\b2b_driver_setup.c /Fe:B2BMaster-Driver-Setup.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:NO /MANIFESTINPUT:drivers\windows\installer\b2b_driver_setup.manifest user32.lib advapi32.lib shell32.lib setupapi.lib newdev.lib cfgmgr32.lib
-      - name: Stage Driver Installer, Bridge & Runtime DLLs into Tauri NSIS Bundle
+      - name: Stage Windows Runtime DLLs into Tauri NSIS Bundle
         shell: pwsh
         run: |
-          $resDriver = "apps\desktop\src-tauri\resources\driver"
           $resRuntime = "apps\desktop\src-tauri\resources\runtime"
-          New-Item -ItemType Directory -Force -Path dist-win-runtime, $resDriver, $resRuntime | Out-Null
+          New-Item -ItemType Directory -Force -Path dist-win-runtime, $resRuntime | Out-Null
 
-          foreach ($dst in @("dist-win-runtime", $resDriver)) {
-            Copy-Item B2BMaster-Driver-Setup.exe $dst\ -Force
-            Copy-Item b2b_win_bridge.exe $dst\ -Force
-            Copy-Item drivers\windows\driver\B2BMaster.inf $dst\ -Force
-            foreach ($signedFile in @("B2BMaster.sys", "B2BMaster.cat")) {
-              $cand = "drivers\windows\driver\x64\Release\$signedFile"
-              if (Test-Path $cand) {
-                Copy-Item $cand $dst\ -Force
-              }
-            }
-          }
-
-          $copiedDlls = 0
           foreach ($dir in @("$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin", "$env:OPENSSL_DIR\bin", "$env:OPENSSL_DIR")) {
             if (Test-Path $dir) {
               Get-ChildItem -Path $dir -Filter "*.dll" -ErrorAction SilentlyContinue |
@@ -132,14 +143,21 @@ jobs:
                 ForEach-Object {
                   Copy-Item $_.FullName -Destination dist-win-runtime\ -Force
                   Copy-Item $_.FullName -Destination $resRuntime\ -Force
-                  $copiedDlls++
                 }
             }
           }
-          if ($copiedDlls -gt 0 -and (Test-Path "$resRuntime\README.txt")) {
+
+          $staged = Get-ChildItem -Path $resRuntime -Filter "*.dll" -ErrorAction SilentlyContinue
+          foreach ($pattern in @("^opus", "^(FLAC|libFLAC)", "^ogg", "^libssl", "^libcrypto")) {
+            if (-not ($staged | Where-Object { $_.Name -match $pattern })) {
+              throw "Missing required Windows runtime DLL matching '$pattern' in $resRuntime (found: $($staged.Name -join ', '))"
+            }
+          }
+          Write-Host "Verified staged Windows runtime DLLs: $($staged.Name -join ', ')"
+          if (Test-Path "$resRuntime\README.txt") {
             Remove-Item "$resRuntime\README.txt" -Force
           }
-      - name: Build Tauri 2 Desktop App (All-in-One NSIS .exe)
+      - name: Build Tauri 2 Desktop App (Zero-Driver NSIS .exe)
         working-directory: apps/desktop
         run: |
           npm install
@@ -150,3 +168,14 @@ jobs:
           path: |
             apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
             dist-win-runtime/*
+      - name: Attach Windows installer to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem "apps\desktop\src-tauri\target\release\bundle\nsis\*.exe"
+          if (-not $files) {
+            throw "No Windows NSIS installer .exe found to upload!"
+          }
+          gh release upload "$env:GITHUB_REF_NAME" $files.FullName --clobber

@@ -281,6 +281,19 @@ impl MasterMixer {
     ///
     /// Strictly zero heap allocations and zero locks.
     pub fn process_block(&mut self, channel_inputs: &[&[f32]], master_out: &mut [f32]) {
+        self.process_block_with_overlay(channel_inputs, None, master_out);
+    }
+
+    /// Mix `channel_inputs` into `master_out` with an optional post-fader stereo overlay (such as
+    /// the idle `-12 dBFS` OBS L -> R check pulse), updating `master_meter` strictly once per tick.
+    ///
+    /// Strictly zero heap allocations and zero locks.
+    pub fn process_block_with_overlay(
+        &mut self,
+        channel_inputs: &[&[f32]],
+        master_overlay: Option<&[f32]>,
+        master_out: &mut [f32],
+    ) {
         let frames = master_out.len() / 2;
         if frames == 0 {
             return;
@@ -379,6 +392,16 @@ impl MasterMixer {
             }
         }
 
+        if let Some(overlay) = master_overlay {
+            let n = (frames * 2).min(overlay.len());
+            for i in 0..n {
+                let s = overlay[i];
+                if s.is_finite() {
+                    master_out[i] = (master_out[i] + s).clamp(-1.0, 1.0);
+                }
+            }
+        }
+
         if limiter_on {
             self.limiter.record_block_min_gr(min_gr);
             self.master_controls
@@ -387,7 +410,7 @@ impl MasterMixer {
             self.master_controls.store_limiter_gr_db(0.0);
         }
 
-        // Post-fader / post-limiter master stereo metering & clip detection
+        // Post-fader / post-limiter / post-overlay master stereo metering & clip detection (strictly once/tick)
         self.master_meter.process_stereo(&master_out[..frames * 2]);
     }
 }
@@ -468,5 +491,24 @@ mod tests {
         let mut out = vec![0.0f32; 512];
         mixer.process_block(&[&a, &b], &mut out);
         assert!((out[500] - 0.5).abs() < 1e-2);
+    }
+
+    #[test]
+    fn process_block_with_overlay_sums_and_meters_in_single_pass() {
+        let mut mixer = MasterMixer::new_two_dj();
+        let silence = vec![0.0f32; 512];
+        let mut overlay = vec![0.0f32; 512];
+        for f in 0..256 {
+            overlay[f * 2] = 0.25; // Left-only -12 dBFS pulse
+            overlay[f * 2 + 1] = 0.0;
+        }
+        let mut out = vec![0.0f32; 512];
+        mixer.process_block_with_overlay(&[&silence, &silence], Some(&overlay), &mut out);
+        assert!((out[100] - 0.25).abs() < 1e-5);
+        assert!(out[101].abs() < 1e-6);
+        let snap = mixer.meter_snapshot();
+        assert!(!snap.master.silent);
+        assert!(snap.master.peak_left_db > -13.0 && snap.master.peak_left_db < -11.0);
+        assert!(snap.master.peak_right_db < -60.0);
     }
 }

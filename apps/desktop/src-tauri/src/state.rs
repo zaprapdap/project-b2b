@@ -8,13 +8,19 @@
 
 use crate::preferences::{load_preferences, save_preferences, DesktopPreferences};
 use b2b_audio_capture::{
-    diagnose_capture_setup, enumerate_input_devices, CaptureConfig, CaptureError,
+    diagnose_capture_setup, enumerate_input_devices, AudioInputDevice, CaptureConfig, CaptureError,
     CaptureStreamHandle,
 };
 use b2b_audio_engine::{spsc_ring_buffer, RingConsumer, RingProducer};
 use b2b_audio_mixer::{ChannelControls, MasterControls, MasterMixer};
+use b2b_audio_playback::broadcast::{
+    classify_broadcast_output, detect_preferred_virtual_cable_safe, generate_obs_test_pulse_block,
+    is_audio_feedback_conflict, is_same_playback_device, suggested_obs_source_name,
+    BroadcastDeviceKind, CaptureEndpointRef,
+};
 use b2b_audio_playback::{
-    enumerate_output_devices, open_playback_sink, MonitorControls, PlaybackStreamHandle,
+    enumerate_output_devices, open_playback_sink, AudioOutputDevice, BoothFrame,
+    BroadcastStreamHandle, MonitorControls, MonitorSourceMode, PlaybackStreamHandle,
 };
 use b2b_audio_protocol::{AudioQualityProfile, StereoMeterSnapshot, INTERNAL_SAMPLE_RATE};
 use b2b_dj_integrations::{dj_compatibility_matrix, AbletonLinkBridge, AbletonLinkState};
@@ -30,13 +36,12 @@ use b2b_sync_protocol::{
     PlaybackState, SyncMode, SyncProvenance, SyncRole, SyncTimelineSnapshot,
 };
 use b2b_telemetry::DiagnosticLog;
-use b2b_virtual_audio::{
-    detect_obs_process, evaluate_livestream_status_with_probes, is_b2b_master_device_installed,
-    VirtualMasterProducer,
-};
+#[cfg(not(target_os = "windows"))]
+use b2b_virtual_audio::{evaluate_livestream_status_with_probes, is_b2b_master_device_installed};
+use b2b_virtual_audio::{detect_obs_process, VirtualMasterProducer};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -122,12 +127,32 @@ pub struct EngineSnapshotDto {
     pub limiter_gr_db: f32,
     pub master_meter: MeterDto,
 
+    // 3-Mode Booth Monitoring (never affects Broadcast Master Mix or recording)
+    pub monitor_mode: String,
     pub remote_monitor_gain_db: f32,
+    pub local_monitor_gain_db: f32,
+    pub master_monitor_gain_db: f32,
+    pub monitor_hear_remote: bool,
+    pub monitor_hear_local: bool,
+    pub monitor_muted: bool,
+    pub monitor_feedback_blocked: bool,
+    pub monitor_loopback_conflict: bool,
+
     pub recording_active: bool,
     pub recording_format: String,
     pub recording_frames: u64,
 
+    // Zero-driver Master Broadcast Output (Windows) + native B2B Master HAL (macOS)
     pub b2b_master_installed: bool,
+    pub broadcast_output_id: String,
+    pub broadcast_output_name: String,
+    pub broadcast_output_kind: String,
+    pub broadcast_obs_source_hint: String,
+    pub broadcast_output_active: bool,
+    pub broadcast_same_as_monitor: bool,
+    pub broadcast_feedback_blocked: bool,
+    pub broadcast_test_tone_active: bool,
+    pub virtual_cable_detected_name: Option<String>,
     pub livestream_device_ready: bool,
     pub livestream_audio_active: bool,
     pub obs_detected: bool,
@@ -161,12 +186,39 @@ pub struct DjCompatDto {
     pub honest_notes: String,
 }
 
-/// Non-blocking device hot-swap command sent from UI commands to the real-time audio loop.
+/// Non-blocking device hot-swap command sent from UI commands to the off-audio `b2b-device-manager` thread.
 pub enum AudioDeviceCmd {
+    Init,
     SetDevices {
         input_id: String,
         output_id: String,
+        guard_gen: u64,
     },
+    SetBroadcastOutput {
+        output_id: String,
+        guard_gen: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct BroadcastRoutingMeta {
+    pub output_id: String,
+    pub output_name: String,
+    pub kind: BroadcastDeviceKind,
+    pub obs_source_hint: String,
+    pub virtual_cable_detected_name: Option<String>,
+}
+
+impl Default for BroadcastRoutingMeta {
+    fn default() -> Self {
+        Self {
+            output_id: "none".into(),
+            output_name: "Off (OBS App Capture / 3-Track Rec)".into(),
+            kind: BroadcastDeviceKind::None,
+            obs_source_hint: "B2B Connect (Application Audio Capture)".into(),
+            virtual_cable_detected_name: None,
+        }
+    }
 }
 
 struct LiveCapture {
@@ -176,17 +228,55 @@ struct LiveCapture {
 
 struct LivePlayback {
     _handle: PlaybackStreamHandle,
-    remote_tx: RingProducer<f32>,
-    local_tx: RingProducer<f32>,
+    frame_tx: RingProducer<BoothFrame>,
+}
+
+struct LiveBroadcast {
+    handle: BroadcastStreamHandle,
+    master_tx: RingProducer<f32>,
+}
+
+enum RetiredAudioHandle {
+    Capture(LiveCapture),
+    Playback(LivePlayback),
+    Broadcast(LiveBroadcast),
+}
+
+/// Displaced audio handles handed off from `b2b-desktop-engine-loop` to `b2b-device-reaper`
+/// so blocking `JoinHandle::join()` NEVER runs on the real-time audio loop, and feedback guards
+/// are ONLY disarmed after old conflicting handles have completely stopped and joined.
+struct RetireBatch {
+    handles: Vec<RetiredAudioHandle>,
+    guard_gen: u64,
+    final_mon_conflict: bool,
+    final_bc_conflict: bool,
+}
+
+/// Pre-opened audio handles delivered from `b2b-device-manager` to `b2b-desktop-engine-loop`
+/// for O(1) lock-free pointer swap.
+struct DeviceSwap {
+    new_capture: Option<Option<LiveCapture>>,
+    new_playback: Option<Option<LivePlayback>>,
+    new_broadcast: Option<Option<LiveBroadcast>>,
+    guard_gen: u64,
+    final_mon_conflict: bool,
+    final_bc_conflict: bool,
 }
 
 pub struct DesktopEngineState {
     pub preferences: Mutex<DesktopPreferences>,
     pub preferences_io_lock: Mutex<()>,
+    pub prefs_dirty: Arc<AtomicBool>,
+    pub prefs_last_edit: Arc<Mutex<Option<Instant>>>,
     pub signaling_url: Mutex<String>,
     pub quality_profile: Mutex<AudioQualityProfile>,
     pub selected_input_id: Mutex<String>,
     pub selected_output_id: Mutex<String>,
+    pub selected_broadcast_output_id: Mutex<String>,
+    pub cached_inputs: Arc<Mutex<Vec<AudioInputDevice>>>,
+    pub cached_outputs: Arc<Mutex<Vec<AudioOutputDevice>>>,
+    pub broadcast_meta: Arc<Mutex<BroadcastRoutingMeta>>,
+    pub routing_guard_gen: Arc<AtomicU64>,
     pub recording_dir: Mutex<PathBuf>,
     pub recording_format: Mutex<RecordingFormat>,
     pub idle_sync_role: Mutex<SyncRole>,
@@ -207,6 +297,13 @@ pub struct DesktopEngineState {
     pub idle_mixer: Arc<Mutex<MasterMixer>>,
     pub idle_virtual_master: Arc<Mutex<Option<VirtualMasterProducer>>>,
 
+    // Lock-free broadcast & feedback-loop guards + 2-second idle OBS test pulse state
+    pub broadcast_stream_open: Arc<AtomicBool>,
+    pub broadcast_feedback_blocked: Arc<AtomicBool>,
+    pub broadcast_same_as_monitor: Arc<AtomicBool>,
+    pub test_tone_cursor: Arc<AtomicU32>,
+    pub test_tone_total: Arc<AtomicU32>,
+
     // Background OS probes & zero-syscall cached snapshot for 100 ms UI polling
     pub b2b_master_installed: Arc<AtomicBool>,
     pub obs_detected: Arc<AtomicBool>,
@@ -222,6 +319,23 @@ pub struct DesktopEngineState {
     pub running: Arc<AtomicBool>,
 }
 
+fn find_capture_ref<'a>(
+    input_id: &str,
+    inputs: &'a [AudioInputDevice],
+) -> Option<CaptureEndpointRef<'a>> {
+    let trimmed = input_id.trim();
+    let matched = if trimmed.eq_ignore_ascii_case("default") {
+        inputs.iter().find(|d| d.is_default)
+    } else {
+        inputs.iter().find(|d| d.id.eq_ignore_ascii_case(trimmed))
+    }?;
+    Some(CaptureEndpointRef {
+        id: matched.id.as_str(),
+        name: matched.name.as_str(),
+        is_b2b_master: matched.is_b2b_master,
+    })
+}
+
 fn open_live_capture(
     input_id: &str,
     last_err: &Arc<Mutex<Option<CaptureError>>>,
@@ -230,7 +344,9 @@ fn open_live_capture(
     let (tx, rx) = spsc_ring_buffer::<f32>(16_384);
     let cfg = CaptureConfig {
         device_id: input_id.to_string(),
-        prefer_loopback: input_id.starts_with("loopback:"),
+        prefer_loopback: input_id.starts_with("loopback:")
+            || input_id.starts_with("wasapi:loopback:")
+            || input_id.eq_ignore_ascii_case("wasapi:default-loopback"),
         ..CaptureConfig::default()
     };
     match CaptureStreamHandle::open_and_spawn(cfg, tx) {
@@ -259,21 +375,18 @@ fn open_live_playback(
     monitor_ctrl: &Arc<MonitorControls>,
     log: &DiagnosticLog,
 ) -> Option<LivePlayback> {
-    let (remote_tx, remote_rx) = spsc_ring_buffer::<f32>(16_384);
-    let (local_tx, local_rx) = spsc_ring_buffer::<f32>(16_384);
+    let (frame_tx, frame_rx) = spsc_ring_buffer::<BoothFrame>(8_192);
     match open_playback_sink(output_id, INTERNAL_SAMPLE_RATE) {
         Ok(sink) => {
-            let handle = PlaybackStreamHandle::spawn_with_local_passthrough(
+            let handle = PlaybackStreamHandle::spawn_booth_monitor(
                 sink,
-                remote_rx,
-                Some(local_rx),
+                frame_rx,
                 Arc::clone(monitor_ctrl),
             );
             log.info("audio", format!("Opened live monitor output '{}'", output_id));
             Some(LivePlayback {
                 _handle: handle,
-                remote_tx,
-                local_tx,
+                frame_tx,
             })
         }
         Err(err) => {
@@ -283,6 +396,84 @@ fn open_live_playback(
             );
             None
         }
+    }
+}
+
+fn open_live_broadcast(
+    output_id: &str,
+    guarded: &Arc<AtomicBool>,
+    log: &DiagnosticLog,
+) -> Option<LiveBroadcast> {
+    let trimmed = output_id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let (master_tx, master_rx) = spsc_ring_buffer::<f32>(16_384);
+    match open_playback_sink(trimmed, INTERNAL_SAMPLE_RATE) {
+        Ok(sink) => {
+            // Dedicated per-stream health atomic avoids old-handle teardown racing new-handle health!
+            let per_stream_healthy = Arc::new(AtomicBool::new(true));
+            let handle = BroadcastStreamHandle::spawn(
+                sink,
+                master_rx,
+                Arc::clone(guarded),
+                per_stream_healthy,
+            );
+            log.info(
+                "audio",
+                format!("Opened Master Broadcast Output '{}'", trimmed),
+            );
+            Some(LiveBroadcast { handle, master_tx })
+        }
+        Err(err) => {
+            log.warn(
+                "audio",
+                format!("Master Broadcast Output '{}' unavailable: {}", trimmed, err),
+            );
+            None
+        }
+    }
+}
+
+fn compute_broadcast_meta(
+    broadcast_id: &str,
+    input_id: &str,
+    inputs: &[AudioInputDevice],
+    outputs: &[AudioOutputDevice],
+) -> BroadcastRoutingMeta {
+    let in_ref = find_capture_ref(input_id, inputs);
+    let vc_name =
+        detect_preferred_virtual_cable_safe(outputs, in_ref, input_id).map(|d| d.name.clone());
+    let trimmed = broadcast_id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return BroadcastRoutingMeta {
+            output_id: "none".into(),
+            output_name: "Off (OBS App Capture / 3-Track Rec)".into(),
+            kind: BroadcastDeviceKind::None,
+            obs_source_hint: "B2B Connect (Application Audio Capture)".into(),
+            virtual_cable_detected_name: vc_name,
+        };
+    }
+
+    let matched = if trimmed.eq_ignore_ascii_case("default") {
+        outputs.iter().find(|d| d.is_default)
+    } else {
+        outputs.iter().find(|d| d.id.eq_ignore_ascii_case(trimmed))
+    };
+
+    let (name, kind) = if let Some(dev) = matched {
+        let k = classify_broadcast_output(&dev.name);
+        (dev.name.clone(), k)
+    } else {
+        (trimmed.to_string(), classify_broadcast_output(trimmed))
+    };
+    let hint = suggested_obs_source_name(&name, kind);
+    BroadcastRoutingMeta {
+        output_id: trimmed.to_string(),
+        output_name: name,
+        kind,
+        obs_source_hint: hint,
+        virtual_cable_detected_name: vc_name,
     }
 }
 
@@ -337,6 +528,56 @@ impl DesktopEngineState {
             prefs.selected_output_id.clone()
         };
 
+        // Hydrate Booth Monitor preferences into lock-free atomics BEFORE opening playback!
+        let resolved_mon_mode = MonitorSourceMode::from_str_name(&prefs.monitor_mode)
+            .unwrap_or(MonitorSourceMode::PartnerOnly);
+        monitor_ctrl.set_mode(resolved_mon_mode);
+        monitor_ctrl.set_remote_gain_db(prefs.monitor_remote_gain_db);
+        monitor_ctrl.set_local_monitor_gain_db(prefs.monitor_local_gain_db);
+        monitor_ctrl.set_master_monitor_gain_db(prefs.monitor_master_gain_db);
+        monitor_ctrl.set_hear_remote(prefs.monitor_hear_remote);
+        monitor_ctrl.set_hear_local(prefs.monitor_hear_local);
+
+        // Enumerate initial inputs & outputs once at startup for safe VB-Cable auto-detect & feedback guards
+        let initial_inputs = enumerate_input_devices();
+        let initial_outputs = enumerate_output_devices();
+        let init_in_ref = find_capture_ref(&resolved_input, &initial_inputs);
+        let resolved_broadcast = {
+            let raw = prefs.selected_broadcast_output_id.trim();
+            if raw.eq_ignore_ascii_case("auto") {
+                detect_preferred_virtual_cable_safe(&initial_outputs, init_in_ref, &resolved_input)
+                    .map(|d| d.id.clone())
+                    .unwrap_or_else(|| "none".to_string())
+            } else if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+                "none".to_string()
+            } else {
+                raw.to_string()
+            }
+        };
+
+        // Arm feedback-loop guards BEFORE opening any playback or broadcast stream!
+        let init_mon_conflict = is_audio_feedback_conflict(
+            init_in_ref,
+            &resolved_input,
+            &resolved_output,
+            &initial_outputs,
+        );
+        monitor_ctrl.set_feedback_guard_active(init_mon_conflict);
+        let init_bc_conflict = is_audio_feedback_conflict(
+            init_in_ref,
+            &resolved_input,
+            &resolved_broadcast,
+            &initial_outputs,
+        );
+        let init_same_out =
+            is_same_playback_device(&resolved_broadcast, &resolved_output, &initial_outputs);
+        let init_bc_meta = compute_broadcast_meta(
+            &resolved_broadcast,
+            &resolved_input,
+            &initial_inputs,
+            &initial_outputs,
+        );
+
         let link_bridge = match AbletonLinkBridge::new(120.0) {
             Ok(bridge) => {
                 if prefs.ableton_link_enabled {
@@ -363,6 +604,10 @@ impl DesktopEngineState {
         );
 
         let (audio_cmd_tx, audio_cmd_rx) = mpsc::channel::<AudioDeviceCmd>();
+        let _ = audio_cmd_tx.send(AudioDeviceCmd::Init);
+        let (swap_tx, swap_rx) = mpsc::channel::<DeviceSwap>();
+        let (retire_tx, retire_rx) = mpsc::channel::<RetireBatch>();
+
         let resolved_sync_follow = prefs.sync_tempo_following;
         let initial_snap = Self::initial_placeholder_snapshot(
             resolved_profile,
@@ -371,15 +616,26 @@ impl DesktopEngineState {
             resolved_sync_mode,
             resolved_sync_follow,
             prefs.ableton_link_enabled && link_bridge.is_some(),
+            &monitor_ctrl,
+            &init_bc_meta,
+            init_bc_conflict,
+            init_same_out,
         );
 
         let state = Arc::new(Self {
             preferences: Mutex::new(prefs),
             preferences_io_lock: Mutex::new(()),
+            prefs_dirty: Arc::new(AtomicBool::new(false)),
+            prefs_last_edit: Arc::new(Mutex::new(None)),
             signaling_url: Mutex::new(resolved_sig),
             quality_profile: Mutex::new(resolved_profile),
             selected_input_id: Mutex::new(resolved_input),
             selected_output_id: Mutex::new(resolved_output),
+            selected_broadcast_output_id: Mutex::new(resolved_broadcast),
+            cached_inputs: Arc::new(Mutex::new(initial_inputs)),
+            cached_outputs: Arc::new(Mutex::new(initial_outputs)),
+            broadcast_meta: Arc::new(Mutex::new(init_bc_meta)),
+            routing_guard_gen: Arc::new(AtomicU64::new(0)),
             recording_dir: Mutex::new(resolved_rec_dir),
             recording_format: Mutex::new(resolved_rec_fmt),
             idle_sync_role: Mutex::new(resolved_sync_role),
@@ -394,6 +650,11 @@ impl DesktopEngineState {
             active_runtime: Arc::new(Mutex::new(None)),
             idle_mixer: Arc::new(Mutex::new(idle_mixer)),
             idle_virtual_master: Arc::new(Mutex::new(VirtualMasterProducer::open_default().ok())),
+            broadcast_stream_open: Arc::new(AtomicBool::new(false)),
+            broadcast_feedback_blocked: Arc::new(AtomicBool::new(init_bc_conflict)),
+            broadcast_same_as_monitor: Arc::new(AtomicBool::new(init_same_out)),
+            test_tone_cursor: Arc::new(AtomicU32::new(0)),
+            test_tone_total: Arc::new(AtomicU32::new(0)),
             b2b_master_installed: Arc::new(AtomicBool::new(false)),
             obs_detected: Arc::new(AtomicBool::new(false)),
             driver_setup_in_progress: Arc::new(AtomicBool::new(false)),
@@ -406,7 +667,267 @@ impl DesktopEngineState {
             running: Arc::new(AtomicBool::new(true)),
         });
 
-        // Background OS probe thread (runs every 2.5 s so 100 ms UI snapshot does ZERO syscalls!)
+        // Debounced background preference writer (eliminates 60 Hz synchronous fsync on slider drags!)
+        let prefs_weak = Arc::downgrade(&state);
+        let _ = thread::Builder::new()
+            .name("b2b-prefs-saver".into())
+            .spawn(move || {
+                loop {
+                    thread::sleep(Duration::from_millis(100));
+                    let Some(st) = prefs_weak.upgrade() else {
+                        break;
+                    };
+                    let shutting_down = !st.running.load(Ordering::Relaxed);
+                    if st.prefs_dirty.load(Ordering::Acquire) {
+                        let ready = shutting_down
+                            || st
+                                .prefs_last_edit
+                                .lock()
+                                .ok()
+                                .and_then(|g| *g)
+                                .map(|t| t.elapsed() >= Duration::from_millis(250))
+                                .unwrap_or(true);
+                        if ready && st.prefs_dirty.swap(false, Ordering::AcqRel) {
+                            let _io_guard = st.preferences_io_lock.lock().unwrap();
+                            let latest = st.preferences.lock().unwrap().clone();
+                            if let Err(err) = save_preferences(&latest) {
+                                st.log.warn("settings", err);
+                            }
+                        }
+                    }
+                    if shutting_down {
+                        break;
+                    }
+                }
+            });
+
+        // Off-audio device reaper: joins displaced audio threads off the real-time loop and ONLY
+        // disarms feedback-loop guards AFTER the old conflicting streams have 100% exited!
+        let reaper_weak = Arc::downgrade(&state);
+        let _ = thread::Builder::new()
+            .name("b2b-device-reaper".into())
+            .spawn(move || {
+                loop {
+                    match retire_rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(batch) => {
+                            // Explicitly join/drop every retired OS audio thread FIRST
+                            drop(batch.handles);
+                            if let Some(st) = reaper_weak.upgrade() {
+                                if st.routing_guard_gen.load(Ordering::Acquire) == batch.guard_gen {
+                                    st.monitor_ctrl
+                                        .set_feedback_guard_active(batch.final_mon_conflict);
+                                    st.broadcast_feedback_blocked
+                                        .store(batch.final_bc_conflict, Ordering::Release);
+                                }
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let Some(st) = reaper_weak.upgrade() else {
+                                break;
+                            };
+                            if !st.running.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            });
+
+        // Off-audio device manager: enumerates endpoints & opens OS audio streams off-audio so
+        // WASAPI/Core Audio/ALSA device switching NEVER stalls `b2b-desktop-engine-loop`!
+        let devmgr_weak = Arc::downgrade(&state);
+        let _ = thread::Builder::new()
+            .name("b2b-device-manager".into())
+            .spawn(move || {
+                let mut current_in = String::new();
+                let mut current_out = String::new();
+                let mut current_bc = String::new();
+                let mut cap_open = false;
+                let mut pb_open = false;
+                let mut bc_open = false;
+
+                loop {
+                    let first_cmd = match audio_cmd_rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(c) => c,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let Some(st) = devmgr_weak.upgrade() else {
+                                break;
+                            };
+                            if !st.running.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+
+                    let Some(st) = devmgr_weak.upgrade() else {
+                        break;
+                    };
+                    if !st.running.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    let mut do_init = false;
+                    let mut pending_dev: Option<(String, String)> = None;
+                    let mut pending_bc: Option<String> = None;
+                    let mut latest_gen = st.routing_guard_gen.load(Ordering::Acquire);
+
+                    let mut absorb = |cmd: AudioDeviceCmd| match cmd {
+                        AudioDeviceCmd::Init => {
+                            do_init = true;
+                        }
+                        AudioDeviceCmd::SetDevices {
+                            input_id,
+                            output_id,
+                            guard_gen,
+                        } => {
+                            pending_dev = Some((input_id, output_id));
+                            latest_gen = latest_gen.max(guard_gen);
+                        }
+                        AudioDeviceCmd::SetBroadcastOutput {
+                            output_id,
+                            guard_gen,
+                        } => {
+                            pending_bc = Some(output_id);
+                            latest_gen = latest_gen.max(guard_gen);
+                        }
+                    };
+                    absorb(first_cmd);
+                    while let Ok(more) = audio_cmd_rx.try_recv() {
+                        absorb(more);
+                    }
+
+                    // On explicit device change, re-enumerate OS endpoints so "default" & virtual
+                    // cables are 100% up-to-date before checking feedback-loop conflicts.
+                    let (inputs, outputs) = if pending_dev.is_some() || pending_bc.is_some() {
+                        let ins = enumerate_input_devices();
+                        let outs = enumerate_output_devices();
+                        if let Ok(mut g) = st.cached_inputs.lock() {
+                            *g = ins.clone();
+                        }
+                        if let Ok(mut g) = st.cached_outputs.lock() {
+                            *g = outs.clone();
+                        }
+                        (ins, outs)
+                    } else {
+                        (
+                            st.cached_inputs.lock().unwrap().clone(),
+                            st.cached_outputs.lock().unwrap().clone(),
+                        )
+                    };
+
+                    let target_in = pending_dev
+                        .as_ref()
+                        .map(|(i, _)| i.clone())
+                        .unwrap_or_else(|| {
+                            if do_init {
+                                st.selected_input_id.lock().unwrap().clone()
+                            } else {
+                                current_in.clone()
+                            }
+                        });
+                    let target_out = pending_dev
+                        .as_ref()
+                        .map(|(_, o)| o.clone())
+                        .unwrap_or_else(|| {
+                            if do_init {
+                                st.selected_output_id.lock().unwrap().clone()
+                            } else {
+                                current_out.clone()
+                            }
+                        });
+                    let target_bc = pending_bc.clone().unwrap_or_else(|| {
+                        if do_init {
+                            st.selected_broadcast_output_id.lock().unwrap().clone()
+                        } else {
+                            current_bc.clone()
+                        }
+                    });
+
+                    let in_ref = find_capture_ref(&target_in, &inputs);
+                    let mon_conflict =
+                        is_audio_feedback_conflict(in_ref, &target_in, &target_out, &outputs);
+                    let bc_conflict =
+                        is_audio_feedback_conflict(in_ref, &target_in, &target_bc, &outputs);
+                    let same_out = is_same_playback_device(&target_bc, &target_out, &outputs);
+                    let meta = compute_broadcast_meta(&target_bc, &target_in, &inputs, &outputs);
+
+                    // Eagerly arm guards BEFORE opening any potentially conflicting stream;
+                    // disarming (`false`) is deferred to `b2b-device-reaper` AFTER old handles exit!
+                    if mon_conflict {
+                        st.monitor_ctrl.set_feedback_guard_active(true);
+                    }
+                    if bc_conflict {
+                        st.broadcast_feedback_blocked.store(true, Ordering::Release);
+                    }
+                    st.broadcast_same_as_monitor
+                        .store(same_out, Ordering::Relaxed);
+                    if let Ok(mut g) = st.broadcast_meta.lock() {
+                        *g = meta;
+                    }
+
+                    let mut new_capture: Option<Option<LiveCapture>> = None;
+                    let mut new_playback: Option<Option<LivePlayback>> = None;
+                    let mut new_broadcast: Option<Option<LiveBroadcast>> = None;
+
+                    if do_init || pending_dev.is_some() {
+                        if do_init
+                            || target_in != current_in
+                            || target_in.eq_ignore_ascii_case("default")
+                            || !cap_open
+                        {
+                            current_in = target_in.clone();
+                            let cap =
+                                open_live_capture(&current_in, &st.last_capture_error, &st.log);
+                            cap_open = cap.is_some();
+                            new_capture = Some(cap);
+                        }
+                        if do_init
+                            || target_out != current_out
+                            || target_out.eq_ignore_ascii_case("default")
+                            || !pb_open
+                        {
+                            current_out = target_out.clone();
+                            let pb = open_live_playback(&current_out, &st.monitor_ctrl, &st.log);
+                            pb_open = pb.is_some();
+                            new_playback = Some(pb);
+                        }
+                    }
+
+                    if do_init || pending_bc.is_some() {
+                        let wants_bc = !target_bc.trim().is_empty()
+                            && !target_bc.eq_ignore_ascii_case("none");
+                        if do_init
+                            || target_bc != current_bc
+                            || target_bc.eq_ignore_ascii_case("default")
+                            || (wants_bc && !bc_open)
+                        {
+                            current_bc = target_bc.clone();
+                            let bc = open_live_broadcast(
+                                &current_bc,
+                                &st.broadcast_feedback_blocked,
+                                &st.log,
+                            );
+                            bc_open = bc.is_some();
+                            new_broadcast = Some(bc);
+                        }
+                    }
+
+                    let _ = swap_tx.send(DeviceSwap {
+                        new_capture,
+                        new_playback,
+                        new_broadcast,
+                        guard_gen: latest_gen,
+                        final_mon_conflict: mon_conflict,
+                        final_bc_conflict: bc_conflict,
+                    });
+                }
+            });
+
+        // Background OS probe thread (runs every 2.5 s so 100 ms UI snapshot does ZERO syscalls;
+        // avoids periodic audio endpoint enumeration so idle Bluetooth headsets are never woken!)
         let probe_weak = Arc::downgrade(&state);
         let _ = thread::Builder::new()
             .name("b2b-os-probe".into())
@@ -418,13 +939,13 @@ impl DesktopEngineState {
                     if !st.running.load(Ordering::Relaxed) {
                         break;
                     }
-                    let installed = is_b2b_master_device_installed();
-                    let obs = detect_obs_process();
-                    st.b2b_master_installed.store(installed, Ordering::Relaxed);
-                    st.obs_detected.store(obs, Ordering::Relaxed);
-                    if installed && !st.driver_setup_in_progress.load(Ordering::Acquire) {
-                        crate::driver_installer::ensure_windows_bridge_running(&st.log);
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let installed = is_b2b_master_device_installed();
+                        st.b2b_master_installed.store(installed, Ordering::Relaxed);
                     }
+                    let obs = detect_obs_process();
+                    st.obs_detected.store(obs, Ordering::Relaxed);
                     drop(st);
 
                     for _ in 0..25 {
@@ -568,27 +1089,46 @@ impl DesktopEngineState {
             });
 
         // Dedicated real-time audio/media/mixer pump thread completely decoupled from WebView UI!
+        // Strictly O(1) device swaps: never opens OS audio streams and never joins displaced threads.
         let engine_weak = Arc::downgrade(&state);
         let _ = thread::Builder::new()
             .name("b2b-desktop-engine-loop".into())
             .spawn(move || {
                 let mut capture: Option<LiveCapture> = None;
                 let mut playback: Option<LivePlayback> = None;
-                let mut current_in = String::new();
-                let mut current_out = String::new();
-
-                if let Some(st) = engine_weak.upgrade() {
-                    current_in = st.selected_input_id.lock().unwrap().clone();
-                    current_out = st.selected_output_id.lock().unwrap().clone();
-                    capture = open_live_capture(&current_in, &st.last_capture_error, &st.log);
-                    playback = open_live_playback(&current_out, &st.monitor_ctrl, &st.log);
-                }
+                let mut broadcast: Option<LiveBroadcast> = None;
 
                 let mut local_buf = vec![0.0f32; 960 * 2];
                 let idle_silence = vec![0.0f32; 960 * 2];
                 let mut idle_master = vec![0.0f32; 960 * 2];
+                let mut test_tone_buf = vec![0.0f32; 960 * 2];
+                let mut booth_frames = vec![BoothFrame::default(); 960];
                 let mut tick = 0u64;
                 let mut next_tick = Instant::now();
+
+                fn pack_booth_frames(
+                    remote: &[f32],
+                    local: &[f32],
+                    master: &[f32],
+                    out: &mut Vec<BoothFrame>,
+                ) -> usize {
+                    let frames = (remote.len().min(local.len()).min(master.len())) / 2;
+                    if out.len() < frames {
+                        out.resize(frames, BoothFrame::default());
+                    }
+                    for f in 0..frames {
+                        let i = f * 2;
+                        out[f] = BoothFrame {
+                            remote_l: remote[i],
+                            remote_r: remote[i + 1],
+                            local_l: local[i],
+                            local_r: local[i + 1],
+                            master_l: master[i],
+                            master_r: master[i + 1],
+                        };
+                    }
+                    frames
+                }
 
                 loop {
                     let Some(st) = engine_weak.upgrade() else {
@@ -598,38 +1138,40 @@ impl DesktopEngineState {
                         break;
                     }
 
-                    // Drain non-blocking device selection updates (coalescing rapid changes)
-                    let mut pending_dev: Option<(String, String)> = None;
-                    while let Ok(cmd) = audio_cmd_rx.try_recv() {
-                        match cmd {
-                            AudioDeviceCmd::SetDevices {
-                                input_id,
-                                output_id,
-                            } => {
-                                pending_dev = Some((input_id, output_id));
+                    // O(1) non-blocking pointer swap of pre-opened handles from `b2b-device-manager`;
+                    // displaced handles are joined off-audio on `b2b-device-reaper` before any guard disarm!
+                    while let Ok(swap) = swap_rx.try_recv() {
+                        let mut retired = Vec::with_capacity(3);
+                        if let Some(next_cap) = swap.new_capture {
+                            if let Some(old) = std::mem::replace(&mut capture, next_cap) {
+                                retired.push(RetiredAudioHandle::Capture(old));
                             }
                         }
-                    }
-                    if let Some((new_in, new_out)) = pending_dev {
-                        if new_in != current_in || capture.is_none() {
-                            capture = None;
-                            current_in = new_in;
-                            capture = open_live_capture(
-                                &current_in,
-                                &st.last_capture_error,
-                                &st.log,
-                            );
+                        if let Some(next_pb) = swap.new_playback {
+                            if let Some(old) = std::mem::replace(&mut playback, next_pb) {
+                                retired.push(RetiredAudioHandle::Playback(old));
+                            }
                         }
-                        if new_out != current_out || playback.is_none() {
-                            playback = None;
-                            current_out = new_out;
-                            playback = open_live_playback(
-                                &current_out,
-                                &st.monitor_ctrl,
-                                &st.log,
-                            );
+                        if let Some(next_bc) = swap.new_broadcast {
+                            if let Some(old) = std::mem::replace(&mut broadcast, next_bc) {
+                                retired.push(RetiredAudioHandle::Broadcast(old));
+                            }
                         }
+                        let _ = retire_tx.send(RetireBatch {
+                            handles: retired,
+                            guard_gen: swap.guard_gen,
+                            final_mon_conflict: swap.final_mon_conflict,
+                            final_bc_conflict: swap.final_bc_conflict,
+                        });
                     }
+
+                    // Mirror live BroadcastStreamHandle health every tick (immediately detects USB unplug!)
+                    let bc_healthy = broadcast
+                        .as_ref()
+                        .map(|b| b.handle.is_healthy())
+                        .unwrap_or(false);
+                    st.broadcast_stream_open
+                        .store(bc_healthy, Ordering::Relaxed);
 
                     // Surface live runtime capture errors (e.g. USB hot-unplug) into diagnostics
                     if let Some(ref cap) = capture {
@@ -658,10 +1200,18 @@ impl DesktopEngineState {
                                 local_buf.fill(0.0);
                             }
 
-                            if let Ok((remote_pcm, _master_pcm)) = rt.process_tick(&local_buf) {
+                            if let Ok((remote_pcm, master_pcm)) = rt.process_tick(&local_buf) {
                                 if let Some(ref mut pb) = playback {
-                                    let _ = pb.remote_tx.push_slice(remote_pcm);
-                                    let _ = pb.local_tx.push_slice(&local_buf);
+                                    let n = pack_booth_frames(
+                                        remote_pcm,
+                                        &local_buf,
+                                        master_pcm,
+                                        &mut booth_frames,
+                                    );
+                                    let _ = pb.frame_tx.push_slice(&booth_frames[..n]);
+                                }
+                                if let Some(ref mut bc) = broadcast {
+                                    let _ = bc.master_tx.push_slice(master_pcm);
                                 }
                             }
                             if tick % 25 == 0 {
@@ -691,17 +1241,48 @@ impl DesktopEngineState {
                             local_buf.fill(0.0);
                         }
 
+                        // Generate optional studio-safe -12 dBFS L -> R OBS check pulse BEFORE mixing
+                        // so `MasterMixer::process_block_with_overlay` meters master strictly ONCE per tick!
+                        let tone_total = st.test_tone_total.load(Ordering::Acquire);
+                        let tone_cur = st.test_tone_cursor.load(Ordering::Acquire);
+                        let tone_overlay: Option<&[f32]> = if tone_total > 0 && tone_cur < tone_total
+                        {
+                            test_tone_buf.fill(0.0);
+                            let wrote = generate_obs_test_pulse_block(
+                                tone_cur,
+                                tone_total,
+                                INTERNAL_SAMPLE_RATE,
+                                &mut test_tone_buf,
+                            );
+                            st.test_tone_cursor.fetch_add(wrote, Ordering::Release);
+                            Some(&test_tone_buf[..idle_len])
+                        } else {
+                            None
+                        };
+
                         if let Ok(mut im) = st.idle_mixer.lock() {
-                            im.process_block(&[&local_buf, &idle_silence], &mut idle_master);
+                            im.process_block_with_overlay(
+                                &[&local_buf, &idle_silence],
+                                tone_overlay,
+                                &mut idle_master,
+                            );
                         }
                         if let Ok(mut ivm) = st.idle_virtual_master.lock() {
                             if let Some(ref mut vdev) = *ivm {
                                 let _ = vdev.write_frames(&idle_master);
                             }
                         }
+                        if let Some(ref mut bc) = broadcast {
+                            let _ = bc.master_tx.push_slice(&idle_master);
+                        }
                         if let Some(ref mut pb) = playback {
-                            let _ = pb.remote_tx.push_slice(&idle_silence);
-                            let _ = pb.local_tx.push_slice(&local_buf);
+                            let n = pack_booth_frames(
+                                &idle_silence,
+                                &local_buf,
+                                &idle_master,
+                                &mut booth_frames,
+                            );
+                            let _ = pb.frame_tx.push_slice(&booth_frames[..n]);
                         }
                         updated_snap = Some(st.build_idle_snapshot());
                     }
@@ -728,6 +1309,7 @@ impl DesktopEngineState {
         state
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn initial_placeholder_snapshot(
         profile: AudioQualityProfile,
         rec_fmt: RecordingFormat,
@@ -735,6 +1317,10 @@ impl DesktopEngineState {
         sync_mode: SyncMode,
         sync_tempo_following: bool,
         link_enabled: bool,
+        monitor_ctrl: &MonitorControls,
+        bc_meta: &BroadcastRoutingMeta,
+        bc_feedback_blocked: bool,
+        bc_same_as_monitor: bool,
     ) -> EngineSnapshotDto {
         EngineSnapshotDto {
             session_active: false,
@@ -766,15 +1352,36 @@ impl DesktopEngineState {
             limiter_enabled: false,
             limiter_gr_db: 0.0,
             master_meter: StereoMeterSnapshot::default().into(),
-            remote_monitor_gain_db: 0.0,
+            monitor_mode: monitor_ctrl.mode().as_str().to_string(),
+            remote_monitor_gain_db: monitor_ctrl.remote_gain_db(),
+            local_monitor_gain_db: monitor_ctrl.local_monitor_gain_db(),
+            master_monitor_gain_db: monitor_ctrl.master_monitor_gain_db(),
+            monitor_hear_remote: monitor_ctrl.is_hear_remote(),
+            monitor_hear_local: monitor_ctrl.is_hear_local(),
+            monitor_muted: monitor_ctrl.is_muted(),
+            monitor_feedback_blocked: monitor_ctrl.is_feedback_currently_blocked(),
+            monitor_loopback_conflict: monitor_ctrl.is_feedback_guard_active(),
             recording_active: false,
             recording_format: rec_fmt.as_str().to_string(),
             recording_frames: 0,
             b2b_master_installed: false,
+            broadcast_output_id: bc_meta.output_id.clone(),
+            broadcast_output_name: bc_meta.output_name.clone(),
+            broadcast_output_kind: bc_meta.kind.as_str().to_string(),
+            broadcast_obs_source_hint: bc_meta.obs_source_hint.clone(),
+            broadcast_output_active: false,
+            broadcast_same_as_monitor: bc_same_as_monitor,
+            broadcast_feedback_blocked: bc_feedback_blocked,
+            broadcast_test_tone_active: false,
+            virtual_cable_detected_name: bc_meta.virtual_cable_detected_name.clone(),
             livestream_device_ready: false,
             livestream_audio_active: false,
             obs_detected: false,
-            livestream_label: "Device Unavailable".into(),
+            livestream_label: if cfg!(target_os = "windows") {
+                "Broadcast Output: Off (App Capture / 3-Track Rec Ready)".into()
+            } else {
+                "Device Unavailable".into()
+            },
             sync_role: sync_role.as_str().to_string(),
             sync_mode: sync_mode.as_str().to_string(),
             sync_tempo_following,
@@ -792,18 +1399,297 @@ impl DesktopEngineState {
         }
     }
 
-    /// Update and atomically persist local preferences (never called on the audio hot path).
+    /// Recompute broadcast labels, same-device notice, and eagerly arm (`true`) any newly
+    /// detected feedback-loop guard from cached OS device inventories (zero syscalls).
+    /// Disarming (`false`) is strictly deferred to `b2b-device-reaper` AFTER displaced audio
+    /// streams have been joined so there is zero feedback window during device swaps.
+    pub fn recompute_routing_guards_eager_arm(&self) {
+        let in_id = self.selected_input_id.lock().unwrap().clone();
+        let out_id = self.selected_output_id.lock().unwrap().clone();
+        let bc_id = self.selected_broadcast_output_id.lock().unwrap().clone();
+        let inputs = self.cached_inputs.lock().unwrap().clone();
+        let outputs = self.cached_outputs.lock().unwrap().clone();
+
+        let in_ref = find_capture_ref(&in_id, &inputs);
+        let mon_conflict = is_audio_feedback_conflict(in_ref, &in_id, &out_id, &outputs);
+        let bc_conflict = is_audio_feedback_conflict(in_ref, &in_id, &bc_id, &outputs);
+        let same_out = is_same_playback_device(&bc_id, &out_id, &outputs);
+        let meta = compute_broadcast_meta(&bc_id, &in_id, &inputs, &outputs);
+
+        if mon_conflict {
+            self.monitor_ctrl.set_feedback_guard_active(true);
+        }
+        if bc_conflict {
+            self.broadcast_feedback_blocked
+                .store(true, Ordering::Release);
+        }
+        self.broadcast_same_as_monitor
+            .store(same_out, Ordering::Relaxed);
+        if let Ok(mut g) = self.broadcast_meta.lock() {
+            *g = meta;
+        }
+    }
+
+    /// Hot-swap DJ capture input & Local Monitoring output devices off-audio, updating guards & preferences.
+    pub fn set_audio_devices(&self, input_id: String, output_id: String) -> EngineSnapshotDto {
+        *self.selected_input_id.lock().unwrap() = input_id.clone();
+        *self.selected_output_id.lock().unwrap() = output_id.clone();
+        let guard_gen = self.routing_guard_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        // Eager-arm immediately before handing off to `b2b-device-manager`; disarm only after old stream exits!
+        self.recompute_routing_guards_eager_arm();
+        if let Ok(tx) = self.audio_cmd_tx.lock() {
+            let _ = tx.send(AudioDeviceCmd::SetDevices {
+                input_id: input_id.clone(),
+                output_id: output_id.clone(),
+                guard_gen,
+            });
+        }
+        let in_copy = input_id.clone();
+        let out_copy = output_id.clone();
+        self.update_preferences_debounced(|p| {
+            p.selected_input_id = in_copy;
+            p.selected_output_id = out_copy;
+        });
+        self.log.info(
+            "audio",
+            format!("Selected capture='{}', monitor='{}'", input_id, output_id),
+        );
+        self.refresh_snapshot_now()
+    }
+
+    /// Hot-swap the dedicated Master Broadcast Output playback device (`"none"` disables it).
+    pub fn set_broadcast_output(&self, output_id: String) -> EngineSnapshotDto {
+        let normalized = {
+            let t = output_id.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("none") {
+                "none".to_string()
+            } else {
+                t.to_string()
+            }
+        };
+        *self.selected_broadcast_output_id.lock().unwrap() = normalized.clone();
+        let guard_gen = self.routing_guard_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.recompute_routing_guards_eager_arm();
+        if let Ok(tx) = self.audio_cmd_tx.lock() {
+            let _ = tx.send(AudioDeviceCmd::SetBroadcastOutput {
+                output_id: normalized.clone(),
+                guard_gen,
+            });
+        }
+        let saved = normalized.clone();
+        self.update_preferences_debounced(|p| p.selected_broadcast_output_id = saved);
+        self.log.info(
+            "audio",
+            format!("Selected Master Broadcast Output='{}'", normalized),
+        );
+        self.refresh_snapshot_now()
+    }
+
+    /// Re-scan OS inputs & playback outputs, find a safe signed virtual cable (VB-Cable /
+    /// VoiceMeeter / BlackHole) that does not loop back into the active capture input, and
+    /// automatically select it as the Master Broadcast Output if found.
+    pub fn auto_detect_and_select_virtual_cable(&self) -> Option<DeviceDto> {
+        let ins = enumerate_input_devices();
+        let outs = enumerate_output_devices();
+        let in_id = self.selected_input_id.lock().unwrap().clone();
+        let in_ref = find_capture_ref(&in_id, &ins);
+        let found = detect_preferred_virtual_cable_safe(&outs, in_ref, &in_id).cloned();
+        if let Ok(mut g) = self.cached_inputs.lock() {
+            *g = ins;
+        }
+        if let Ok(mut g) = self.cached_outputs.lock() {
+            *g = outs;
+        }
+        if let Some(dev) = found {
+            let dto = DeviceDto {
+                id: dev.id.clone(),
+                name: dev.name.clone(),
+                host_api: dev.host_api.clone(),
+                kind: "PlaybackOutput".into(),
+                channels: dev.channels,
+                sample_rate: dev.default_sample_rate,
+                is_default: dev.is_default,
+                is_b2b_master: false,
+            };
+            let _ = self.set_broadcast_output(dev.id);
+            Some(dto)
+        } else {
+            self.recompute_routing_guards_eager_arm();
+            let _ = self.refresh_snapshot_now();
+            None
+        }
+    }
+
+    /// Trigger a studio-safe `-12 dBFS` 2-second Left -> Right stereo check pulse on the Master
+    /// Broadcast Bus so DJs can verify OBS Studio meters before going live. Refuses while live,
+    /// while feedback-guarded, or when no broadcast destination will actually receive the pulse!
+    pub fn trigger_broadcast_test_tone(&self) -> Result<EngineSnapshotDto, String> {
+        if self.active_runtime.lock().unwrap().is_some() {
+            return Err(
+                "Test OBS Feed is disabled while a live B2B session is active so it can never interrupt your set."
+                    .into(),
+            );
+        }
+        let bc_meta = self.broadcast_meta.lock().unwrap().clone();
+        if bc_meta.kind != BroadcastDeviceKind::None {
+            if self.broadcast_feedback_blocked.load(Ordering::Relaxed) {
+                return Err(
+                    "Master Broadcast Output is currently muted by the Feedback-Loop Guard. Pick VB-Cable ('CABLE Input') or a separate output in Step 5 first."
+                        .into(),
+                );
+            }
+            if !self.broadcast_stream_open.load(Ordering::Relaxed) {
+                return Err(format!(
+                    "Master Broadcast Output '{}' is currently unavailable or disconnected. Check the device in Step 5 and click Refresh.",
+                    bc_meta.output_name
+                ));
+            }
+        } else {
+            #[cfg(target_os = "windows")]
+            if self.monitor_ctrl.mode() != MonitorSourceMode::MasterMix {
+                return Err(
+                    "Master Broadcast Output is Off. Pick VB-Cable ('CABLE Input') or a spare output in Step 5 — OR switch Booth Monitor (Step 2) to 'Master Mix' for OBS Application Audio Capture — before running Test OBS Feed."
+                        .into(),
+                );
+            }
+        }
+        let total = INTERNAL_SAMPLE_RATE * 2; // 2.0 seconds (1s Left, 1s Right)
+        self.test_tone_cursor.store(0, Ordering::Release);
+        self.test_tone_total.store(total, Ordering::Release);
+        self.log
+            .info("audio", "Triggered 2-second -12 dBFS L->R OBS check pulse");
+        Ok(self.refresh_snapshot_now())
+    }
+
+    fn cancel_broadcast_test_tone(&self) {
+        self.test_tone_total.store(0, Ordering::Release);
+        self.test_tone_cursor.store(0, Ordering::Release);
+    }
+
+    fn is_test_tone_active(&self) -> bool {
+        let total = self.test_tone_total.load(Ordering::Acquire);
+        let cur = self.test_tone_cursor.load(Ordering::Acquire);
+        total > 0 && cur < total
+    }
+
+    /// Compute honest, platform-aware livestream readiness & status label without syscalls.
+    fn resolve_livestream_view(
+        &self,
+        master_meter: &StereoMeterSnapshot,
+        shm_stats: Option<b2b_virtual_audio::VirtualAudioStats>,
+        recording_active: bool,
+        b2b_master_installed: bool,
+        obs_detected: bool,
+        bc_meta: &BroadcastRoutingMeta,
+    ) -> (bool, bool, String) {
+        let bc_open = self.broadcast_stream_open.load(Ordering::Relaxed);
+        let bc_blocked = self.broadcast_feedback_blocked.load(Ordering::Relaxed);
+        let tone_active = self.is_test_tone_active();
+        let has_signal = !master_meter.silent || tone_active;
+
+        // If a dedicated Master Broadcast Output playback device is selected, report its true live state
+        if bc_meta.kind != BroadcastDeviceKind::None {
+            if bc_blocked {
+                return (
+                    false,
+                    false,
+                    "Broadcast Paused — Loopback Feedback Blocked".into(),
+                );
+            }
+            if !bc_open {
+                return (
+                    false,
+                    false,
+                    format!("Broadcast Output Unavailable ({})", bc_meta.output_name),
+                );
+            }
+            let label = if recording_active && has_signal {
+                format!("Recording Active -> {}", bc_meta.output_name)
+            } else if !has_signal {
+                format!("Ready -> {} (No Signal Yet)", bc_meta.output_name)
+            } else if obs_detected {
+                format!("Sending 48 kHz Stereo -> {} (OBS Detected)", bc_meta.output_name)
+            } else {
+                format!("Sending 48 kHz Stereo -> {}", bc_meta.output_name)
+            };
+            return (true, has_signal, label);
+        }
+
+        // On Windows with Broadcast Output = None: stay calm & honest (never demand unsigned B2BMaster.sys!)
+        #[cfg(target_os = "windows")]
+        {
+            let _ = (shm_stats, b2b_master_installed);
+            if recording_active && has_signal {
+                return (true, true, "Recording Active (3-Track WAV/FLAC)".into());
+            }
+            let label = if obs_detected {
+                "Broadcast Output: Off (Use OBS App Capture or Pick VB-Cable in Step 5)".into()
+            } else {
+                "Broadcast Output: Off (OBS App Capture / 3-Track Rec Ready)".into()
+            };
+            return (false, false, label);
+        }
+
+        // On macOS & Linux: evaluate native user-space B2B Master HAL / PipeWire shared-memory ring
+        #[cfg(not(target_os = "windows"))]
+        {
+            let ls = evaluate_livestream_status_with_probes(
+                master_meter,
+                shm_stats,
+                recording_active,
+                b2b_master_installed,
+                obs_detected,
+            );
+            (
+                ls.device_ready,
+                ls.audio_active || (ls.device_ready && tone_active),
+                ls.state_label,
+            )
+        }
+    }
+
+    /// Update local preferences in memory and queue a debounced background disk write
+    /// (zero synchronous `fsync` on UI / high-frequency slider drags!).
+    pub fn update_preferences_debounced<F: FnOnce(&mut DesktopPreferences)>(&self, edit: F) {
+        {
+            let mut guard = self.preferences.lock().unwrap();
+            edit(&mut guard);
+        }
+        if let Ok(mut ts) = self.prefs_last_edit.lock() {
+            *ts = Some(Instant::now());
+        }
+        self.prefs_dirty.store(true, Ordering::Release);
+    }
+
+    /// Update and immediately persist local preferences for infrequent discrete settings changes.
     pub fn update_preferences<F: FnOnce(&mut DesktopPreferences)>(&self, edit: F) {
         {
             let mut guard = self.preferences.lock().unwrap();
             edit(&mut guard);
         }
+        self.prefs_dirty.store(false, Ordering::Release);
         // Serialize disk writes and always save the latest in-memory snapshot (M6)
         let _io_guard = self.preferences_io_lock.lock().unwrap();
         let latest = self.preferences.lock().unwrap().clone();
         if let Err(err) = save_preferences(&latest) {
             self.log.warn("settings", err);
         }
+    }
+
+    /// Lock-free (with respect to `active_runtime`) leaf patch of Booth Monitor fields inside
+    /// `cached_snapshot` so 60 Hz monitor slider drags NEVER contend with the real-time audio loop!
+    pub fn patch_cached_monitor_snapshot(&self) -> EngineSnapshotDto {
+        let mut snap = self.cached_snapshot.lock().unwrap();
+        snap.monitor_mode = self.monitor_ctrl.mode().as_str().to_string();
+        snap.remote_monitor_gain_db = self.monitor_ctrl.remote_gain_db();
+        snap.local_monitor_gain_db = self.monitor_ctrl.local_monitor_gain_db();
+        snap.master_monitor_gain_db = self.monitor_ctrl.master_monitor_gain_db();
+        snap.monitor_hear_remote = self.monitor_ctrl.is_hear_remote();
+        snap.monitor_hear_local = self.monitor_ctrl.is_hear_local();
+        snap.monitor_muted = self.monitor_ctrl.is_muted();
+        snap.monitor_feedback_blocked = self.monitor_ctrl.is_feedback_currently_blocked();
+        snap.monitor_loopback_conflict = self.monitor_ctrl.is_feedback_guard_active();
+        snap.clone()
     }
 
     pub fn saved_preferences(&self) -> DesktopPreferences {
@@ -900,10 +1786,20 @@ impl DesktopEngineState {
             .lock()
             .map(|g| *g)
             .unwrap_or_default();
+        let bc_meta = self.broadcast_meta.lock().unwrap().clone();
 
         let net: NetworkMetrics = rt.network_metrics();
         let mix = rt.mixer_meters();
-        let ls = rt.livestream_status_with_probes(installed, obs);
+        let shm_stats = rt.virtual_master.as_ref().map(|v| v.stats());
+        let rec_active = rt.recorder.as_ref().map(|r| r.is_active()).unwrap_or(false);
+        let (ls_ready, ls_active, ls_label) = self.resolve_livestream_view(
+            &mix.master,
+            shm_stats,
+            rec_active,
+            installed,
+            obs,
+            &bc_meta,
+        );
         let sync: SyncTimelineSnapshot = rt.projected_sync_timeline();
         let jb = rt.buffer_health();
 
@@ -924,7 +1820,9 @@ impl DesktopEngineState {
             .find(|p| p.peer_id != rt.session.local_peer_id)
             .map(|p| p.dj_name.clone());
 
-        let rec_active = rt.recorder.as_ref().map(|r| r.is_active()).unwrap_or(false);
+        let bc_open = self.broadcast_stream_open.load(Ordering::Relaxed);
+        let bc_blocked = self.broadcast_feedback_blocked.load(Ordering::Relaxed);
+        let bc_same = self.broadcast_same_as_monitor.load(Ordering::Relaxed);
 
         EngineSnapshotDto {
             session_active: true,
@@ -964,8 +1862,15 @@ impl DesktopEngineState {
             limiter_enabled: rt.master_controls().is_limiter_enabled(),
             limiter_gr_db: mix.limiter_gain_reduction_db,
             master_meter: mix.master.into(),
-            remote_monitor_gain_db: 20.0
-                * rt.monitor_controls.remote_gain_linear().max(1e-5).log10(),
+            monitor_mode: rt.monitor_controls.mode().as_str().to_string(),
+            remote_monitor_gain_db: rt.monitor_controls.remote_gain_db(),
+            local_monitor_gain_db: rt.monitor_controls.local_monitor_gain_db(),
+            master_monitor_gain_db: rt.monitor_controls.master_monitor_gain_db(),
+            monitor_hear_remote: rt.monitor_controls.is_hear_remote(),
+            monitor_hear_local: rt.monitor_controls.is_hear_local(),
+            monitor_muted: rt.monitor_controls.is_muted(),
+            monitor_feedback_blocked: rt.monitor_controls.is_feedback_currently_blocked(),
+            monitor_loopback_conflict: rt.monitor_controls.is_feedback_guard_active(),
             recording_active: rec_active,
             recording_format: rec_fmt.as_str().to_string(),
             recording_frames: rt
@@ -973,11 +1878,22 @@ impl DesktopEngineState {
                 .as_ref()
                 .map(|r| r.frames_written())
                 .unwrap_or(0),
-            b2b_master_installed: ls.b2b_master_installed,
-            livestream_device_ready: ls.device_ready,
-            livestream_audio_active: ls.audio_active,
-            obs_detected: ls.obs_process_detected,
-            livestream_label: ls.state_label,
+            b2b_master_installed: installed,
+            broadcast_output_id: bc_meta.output_id,
+            broadcast_output_name: bc_meta.output_name,
+            broadcast_output_kind: bc_meta.kind.as_str().to_string(),
+            broadcast_obs_source_hint: bc_meta.obs_source_hint,
+            broadcast_output_active: bc_meta.kind != BroadcastDeviceKind::None
+                && bc_open
+                && !bc_blocked,
+            broadcast_same_as_monitor: bc_same,
+            broadcast_feedback_blocked: bc_blocked,
+            broadcast_test_tone_active: false,
+            virtual_cable_detected_name: bc_meta.virtual_cable_detected_name,
+            livestream_device_ready: ls_ready,
+            livestream_audio_active: ls_active,
+            obs_detected: obs,
+            livestream_label: ls_label,
             sync_role: rt.sync_engine.role().as_str().to_string(),
             sync_mode: rt.sync_engine.sync_mode().as_str().to_string(),
             sync_tempo_following: rt.sync_engine.is_tempo_following(),
@@ -1008,6 +1924,7 @@ impl DesktopEngineState {
             .lock()
             .map(|g| *g)
             .unwrap_or_default();
+        let bc_meta = self.broadcast_meta.lock().unwrap().clone();
 
         let idle_snap = self.idle_mixer.lock().unwrap().meter_snapshot();
         let shm_stats = self
@@ -1016,13 +1933,18 @@ impl DesktopEngineState {
             .unwrap()
             .as_ref()
             .map(|v| v.stats());
-        let ls = evaluate_livestream_status_with_probes(
+        let (ls_ready, ls_active, ls_label) = self.resolve_livestream_view(
             &idle_snap.master,
             shm_stats,
             false,
             installed,
             obs,
+            &bc_meta,
         );
+
+        let bc_open = self.broadcast_stream_open.load(Ordering::Relaxed);
+        let bc_blocked = self.broadcast_feedback_blocked.load(Ordering::Relaxed);
+        let bc_same = self.broadcast_same_as_monitor.load(Ordering::Relaxed);
 
         // Solo Local Link Soundcheck: expose live BPM & 4-beat bar phase even before a partner joins!
         let local_link_live = link_st.enabled && link_st.num_peers > 0 && link_st.bpm >= 40.0;
@@ -1061,16 +1983,34 @@ impl DesktopEngineState {
             limiter_enabled: self.master_ctrl.is_limiter_enabled(),
             limiter_gr_db: idle_snap.limiter_gain_reduction_db,
             master_meter: idle_snap.master.into(),
-            remote_monitor_gain_db: 20.0
-                * self.monitor_ctrl.remote_gain_linear().max(1e-5).log10(),
+            monitor_mode: self.monitor_ctrl.mode().as_str().to_string(),
+            remote_monitor_gain_db: self.monitor_ctrl.remote_gain_db(),
+            local_monitor_gain_db: self.monitor_ctrl.local_monitor_gain_db(),
+            master_monitor_gain_db: self.monitor_ctrl.master_monitor_gain_db(),
+            monitor_hear_remote: self.monitor_ctrl.is_hear_remote(),
+            monitor_hear_local: self.monitor_ctrl.is_hear_local(),
+            monitor_muted: self.monitor_ctrl.is_muted(),
+            monitor_feedback_blocked: self.monitor_ctrl.is_feedback_currently_blocked(),
+            monitor_loopback_conflict: self.monitor_ctrl.is_feedback_guard_active(),
             recording_active: false,
             recording_format: rec_fmt.as_str().to_string(),
             recording_frames: 0,
-            b2b_master_installed: ls.b2b_master_installed,
-            livestream_device_ready: ls.device_ready,
-            livestream_audio_active: ls.audio_active,
-            obs_detected: ls.obs_process_detected,
-            livestream_label: ls.state_label,
+            b2b_master_installed: installed,
+            broadcast_output_id: bc_meta.output_id,
+            broadcast_output_name: bc_meta.output_name,
+            broadcast_output_kind: bc_meta.kind.as_str().to_string(),
+            broadcast_obs_source_hint: bc_meta.obs_source_hint,
+            broadcast_output_active: bc_meta.kind != BroadcastDeviceKind::None
+                && bc_open
+                && !bc_blocked,
+            broadcast_same_as_monitor: bc_same,
+            broadcast_feedback_blocked: bc_blocked,
+            broadcast_test_tone_active: self.is_test_tone_active(),
+            virtual_cable_detected_name: bc_meta.virtual_cable_detected_name,
+            livestream_device_ready: ls_ready,
+            livestream_audio_active: ls_active,
+            obs_detected: obs,
+            livestream_label: ls_label,
             sync_role: sync_role.as_str().to_string(),
             sync_mode: sync_mode.as_str().to_string(),
             sync_tempo_following: sync_follow,
@@ -1118,7 +2058,8 @@ impl DesktopEngineState {
 
     /// Off-thread host session creation + non-locking background SDP negotiation (`C2`).
     pub fn create_session_blocking(self: &Arc<Self>, dj_name: String) -> Result<EngineSnapshotDto, String> {
-        // Tear down any previous session cleanly before hosting a new one
+        // Cancel any idle OBS test pulse & tear down any previous session cleanly
+        self.cancel_broadcast_test_tone();
         let _ = self.disconnect_blocking();
         if !dj_name.trim().is_empty() {
             let name_copy = dj_name.trim().to_string();
@@ -1160,7 +2101,11 @@ impl DesktopEngineState {
         let generation = self.session_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let cancel = Arc::new(AtomicBool::new(false));
         *self.active_negotiation_cancel.lock().unwrap() = Some(Arc::clone(&cancel));
-        *self.active_runtime.lock().unwrap() = Some(rt);
+        {
+            let mut guard = self.active_runtime.lock().unwrap();
+            self.cancel_broadcast_test_tone();
+            *guard = Some(rt);
+        }
 
         // Background host negotiation thread NEVER holds `active_runtime` across network waits!
         let weak_state = Arc::downgrade(self);
@@ -1246,6 +2191,7 @@ impl DesktopEngineState {
         room_or_invite: String,
         dj_name: String,
     ) -> Result<EngineSnapshotDto, String> {
+        self.cancel_broadcast_test_tone();
         let _ = self.disconnect_blocking();
         if !dj_name.trim().is_empty() {
             let name_copy = dj_name.trim().to_string();
@@ -1303,7 +2249,11 @@ impl DesktopEngineState {
             }
             return Err("session cancelled before join completed".into());
         }
-        *self.active_runtime.lock().unwrap() = Some(rt);
+        {
+            let mut guard = self.active_runtime.lock().unwrap();
+            self.cancel_broadcast_test_tone();
+            *guard = Some(rt);
+        }
         Ok(self.refresh_snapshot_now())
     }
 
@@ -1417,7 +2367,11 @@ impl DesktopEngineState {
     }
 
     pub fn list_devices(&self) -> (Vec<DeviceDto>, Vec<DeviceDto>) {
-        let inputs = enumerate_input_devices()
+        let raw_inputs = enumerate_input_devices();
+        if let Ok(mut g) = self.cached_inputs.lock() {
+            *g = raw_inputs.clone();
+        }
+        let inputs = raw_inputs
             .into_iter()
             .map(|d| DeviceDto {
                 id: d.id,
@@ -1430,7 +2384,12 @@ impl DesktopEngineState {
                 is_b2b_master: d.is_b2b_master,
             })
             .collect();
-        let outputs = enumerate_output_devices()
+        let raw_outputs = enumerate_output_devices();
+        if let Ok(mut g) = self.cached_outputs.lock() {
+            *g = raw_outputs.clone();
+        }
+        self.recompute_routing_guards_eager_arm();
+        let outputs = raw_outputs
             .into_iter()
             .map(|d| DeviceDto {
                 id: d.id,
@@ -1458,11 +2417,19 @@ impl DesktopEngineState {
             clip_right: snap.dj1_meter.clip_right,
             ..StereoMeterSnapshot::default()
         };
-        diagnose_capture_setup(
+
+        // On Windows & Linux, custom kernel B2BMaster.sys is not required; only macOS expects B2B Master HAL.
+        let virtual_device_ok = if cfg!(target_os = "macos") {
+            snap.b2b_master_installed || snap.broadcast_output_active
+        } else {
+            true
+        };
+
+        let mut results: Vec<DiagnosticDto> = diagnose_capture_setup(
             dev,
             &meter,
             capture_err.as_ref(),
-            snap.b2b_master_installed,
+            virtual_device_ok,
         )
         .into_iter()
         .map(|i| DiagnosticDto {
@@ -1470,7 +2437,42 @@ impl DesktopEngineState {
             summary: i.summary,
             dj_remediation: i.dj_remediation,
         })
-        .collect()
+        .collect();
+
+        if snap.monitor_feedback_blocked {
+            results.push(DiagnosticDto {
+                kind: "FeedbackLoopBlocked".into(),
+                summary: "Local Booth Monitoring was safely muted to block a WASAPI loopback feedback loop.".into(),
+                dj_remediation: "Your DJ Audio Input is capturing loopback from the same device selected as Local Monitoring Output. Pick a different headphone/speaker device in Step 2, or switch Booth Monitoring back to 'Partner Only'.".into(),
+            });
+        }
+
+        if snap.broadcast_feedback_blocked {
+            results.push(DiagnosticDto {
+                kind: "BroadcastFeedbackBlocked".into(),
+                summary: "Master Broadcast Output was safely muted to block a loopback feedback loop.".into(),
+                dj_remediation: "Your DJ Audio Input is capturing loopback from the same device selected as Master Broadcast Output. Pick VB-Cable ('CABLE Input') or a separate unused output in Step 5.".into(),
+            });
+        }
+
+        if snap.broadcast_same_as_monitor {
+            results.push(DiagnosticDto {
+                kind: "SameBroadcastAndMonitor".into(),
+                summary: "Master Broadcast Output and Local Monitoring Output point to the same playback device.".into(),
+                dj_remediation: "To avoid double volume in your headphones and keep monitor adjustments separate from OBS Studio, select VB-Cable ('CABLE Input') or a separate output for Step 5.".into(),
+            });
+        }
+
+        #[cfg(target_os = "windows")]
+        if snap.broadcast_output_kind == "none" {
+            results.push(DiagnosticDto {
+                kind: "BroadcastOutputOff".into(),
+                summary: "Master Broadcast Output is currently set to Off (zero-install / 3-track recording mode).".into(),
+                dj_remediation: "For clean OBS Studio / Audacity capture with Secure Boot ON, install free signed VB-Cable in Step 5 and click 'Refresh & Auto-Detect', or use OBS 'Application Audio Capture' while monitoring Master Mix.".into(),
+            });
+        }
+
+        results
     }
 
     pub fn compatibility_matrix(&self) -> Vec<DjCompatDto> {
@@ -1492,6 +2494,13 @@ impl DesktopEngineState {
 impl Drop for DesktopEngineState {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
+        if self.prefs_dirty.swap(false, Ordering::AcqRel) {
+            if let Ok(_io_guard) = self.preferences_io_lock.lock() {
+                if let Ok(latest) = self.preferences.lock() {
+                    let _ = save_preferences(&latest);
+                }
+            }
+        }
         if let Some(ref bridge) = self.link_bridge {
             bridge.set_enabled(false);
         }

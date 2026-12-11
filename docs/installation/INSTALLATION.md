@@ -28,27 +28,19 @@
    ./drivers/macos/scripts/uninstall_macos_driver.sh
    ```
 
-### Windows 10 & 11 (x64 & ARM64)
-1. Install Visual Studio 2022 (C++ Desktop workload), Windows Driver Kit (WDK), Node.js 22+, Rust, and OpenSSL 3 + libopus DLLs.
-2. Build `drivers/windows/driver/B2BMaster.vcxproj` in Release mode (x64 or ARM64).
-3. **Important Windows Driver Signing Requirement:**
-   - Windows 10/11 with Secure Boot enabled strictly requires kernel-mode `.sys` audio drivers to be signed via **Microsoft Partner Center Attestation Signing** (requires an EV Code Signing Certificate) or WHQL HLK certification.
-   - Package & EV-sign for submission with `drivers/windows/scripts/sign_and_package_attestation.ps1`.
-   - Never bypass Windows security or disable Secure Boot on end-user systems.
-4. Install the signed driver from an elevated PowerShell prompt:
-   ```powershell
-   .\drivers\windows\scripts\install_windows_driver.ps1
-   ```
-5. Build the Tauri 2 Desktop App:
-   ```powershell
-   cd apps\desktop
-   npm install
-   npm run tauri build
-   ```
-6. To uninstall the Windows virtual audio device:
-   ```powershell
-   .\drivers\windows\scripts\uninstall_windows_driver.ps1
-   ```
+### Windows 10 & 11 (x64 — Zero Custom Kernel Drivers, Secure Boot ON)
+1. **End-User Install (Recommended):** Download and run the **B2B Connect Windows NSIS installer** (`.exe`) from [GitHub Releases](https://github.com/zaprapdap/project-b2b/releases).
+   - **No unsigned `.sys` kernel driver is installed or required** (as of v0.3.0, the legacy `B2BMaster.sys` kernel driver in `drivers/windows/` is retired/deprecated so Windows Secure Boot stays ON).
+   - For the cleanest OBS Studio / Audacity / Reaper capture, install free, Microsoft-signed **[VB-Cable](https://vb-audio.com/Cable/)** (external third-party download; never bundled) and click **Refresh & Auto-Detect** in **2. Audio & Wizard -> Step 5** — or leave Master Broadcast Output **Off** and use OBS Studio's built-in **Application Audio Capture** with Booth Monitor set to **Master Mix**.
+2. **Building from Source (Windows Developers):**
+   - Install Visual Studio 2022 (C++ Desktop workload), Node.js 22+, Rust, vcpkg (`opus:x64-windows`, `libflac:x64-windows`), and OpenSSL 3. *(No Windows Driver Kit / WDK needed!)*
+   - Build the Tauri 2 Desktop App:
+     ```powershell
+     cd apps\desktop
+     npm install
+     npm run tauri build
+     ```
+3. **Uninstalling:** Use standard Windows **Settings -> Apps -> Installed apps -> B2B Connect -> Uninstall** (no kernel driver removal required).
 
 ---
 
