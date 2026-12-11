@@ -3,12 +3,14 @@ import React, { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   DesktopPreferencesDto,
+  DeviceDto,
   DeviceInventoryDto,
   DiagnosticDto,
   DjAppPresetId,
   DjCompatDto,
   DriverInstallerStatusDto,
   EngineSnapshotDto,
+  MonitorConfigPatch,
   NavTab,
 } from "./types/engine";
 import { AudioWizard } from "./components/AudioWizard";
@@ -56,15 +58,32 @@ const INITIAL_SNAPSHOT: EngineSnapshotDto = {
   limiter_enabled: false,
   limiter_gr_db: 0,
   master_meter: INITIAL_METER,
+  monitor_mode: "partner_only",
   remote_monitor_gain_db: 0,
+  local_monitor_gain_db: 0,
+  master_monitor_gain_db: 0,
+  monitor_hear_remote: true,
+  monitor_hear_local: false,
+  monitor_muted: false,
+  monitor_feedback_blocked: false,
+  monitor_loopback_conflict: false,
   recording_active: false,
   recording_format: "wav_float32",
   recording_frames: 0,
   b2b_master_installed: false,
+  broadcast_output_id: "none",
+  broadcast_output_name: "Off (OBS App Capture / 3-Track Rec)",
+  broadcast_output_kind: "none",
+  broadcast_obs_source_hint: "B2B Connect (Application Audio Capture)",
+  broadcast_output_active: false,
+  broadcast_same_as_monitor: false,
+  broadcast_feedback_blocked: false,
+  broadcast_test_tone_active: false,
+  virtual_cable_detected_name: null,
   livestream_device_ready: false,
   livestream_audio_active: false,
   obs_detected: false,
-  livestream_label: "Device Unavailable",
+  livestream_label: "Broadcast Output: Off",
   sync_role: "off",
   sync_mode: "bpm_only",
   sync_tempo_following: true,
@@ -99,6 +118,9 @@ function normalizeAppPreset(val: string): DjAppPresetId {
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<NavTab>("session");
+  const [wizardJumpStep, setWizardJumpStep] = useState<number>(0);
+  const [wizardJumpNonce, setWizardJumpNonce] = useState<number>(0);
+
   const [snapshot, setSnapshot] = useState<EngineSnapshotDto>(INITIAL_SNAPSHOT);
   const [devices, setDevices] = useState<DeviceInventoryDto>({ inputs: [], outputs: [] });
   const [diagnostics, setDiagnostics] = useState<DiagnosticDto[]>([]);
@@ -107,6 +129,7 @@ export const App: React.FC = () => {
   const [driverBusy, setDriverBusy] = useState(false);
   const [selectedInput, setSelectedInput] = useState("default");
   const [selectedOutput, setSelectedOutput] = useState("default");
+  const [selectedBroadcastOutput, setSelectedBroadcastOutput] = useState("none");
   const [preferredDjApp, setPreferredDjApp] = useState<DjAppPresetId>("djay_pro");
 
   const [djName, setDjName] = useState("DJ Booth 1");
@@ -124,6 +147,12 @@ export const App: React.FC = () => {
       setErrorMsg(String(err));
       return null;
     }
+  }, []);
+
+  const jumpToWizardStep = useCallback((stepIdx: number) => {
+    setWizardJumpStep(stepIdx);
+    setWizardJumpNonce((n) => n + 1);
+    setTab("audio");
   }, []);
 
   const refreshDriverStatus = useCallback(async () => {
@@ -144,6 +173,11 @@ export const App: React.FC = () => {
         if (prefs.selected_input_id) setSelectedInput(prefs.selected_input_id);
         if (prefs.selected_output_id) setSelectedOutput(prefs.selected_output_id);
         if (prefs.recording_dir) setRecordingDir(prefs.recording_dir);
+      }
+      const initialSnap = await runCmd<EngineSnapshotDto>("get_engine_snapshot");
+      if (initialSnap) {
+        setSnapshot(initialSnap);
+        setSelectedBroadcastOutput(initialSnap.broadcast_output_id || "none");
       }
       await refreshDriverStatus();
       const diag = await runCmd<DiagnosticDto[]>("run_audio_diagnostics");
@@ -181,6 +215,58 @@ export const App: React.FC = () => {
   const handleSelectDjApp = (appId: DjAppPresetId) => {
     setPreferredDjApp(appId);
     void runCmd("set_preferred_dj_app", { appId });
+  };
+
+  const handleSelectDevices = async (inId: string, outId: string) => {
+    setSelectedInput(inId);
+    setSelectedOutput(outId);
+    const snap = await runCmd<EngineSnapshotDto>("set_audio_devices", {
+      inputId: inId,
+      outputId: outId,
+    });
+    if (snap) setSnapshot(snap);
+  };
+
+  const handleSelectBroadcastOutput = async (outputId: string) => {
+    setSelectedBroadcastOutput(outputId);
+    const snap = await runCmd<EngineSnapshotDto>("set_broadcast_output", { outputId });
+    if (snap) {
+      setSnapshot(snap);
+      setSelectedBroadcastOutput(snap.broadcast_output_id || "none");
+    }
+  };
+
+  const handleAutoDetectVirtualCable = async () => {
+    await refreshDriverStatus();
+    const detected = await runCmd<DeviceDto | null>("auto_detect_virtual_cable");
+    if (detected) {
+      setSelectedBroadcastOutput(detected.id);
+      setNoticeMsg(
+        `Detected & selected ${detected.name} for Master Broadcast Output! Open Step 6 to confirm OBS.`
+      );
+    } else {
+      setNoticeMsg(
+        "No virtual patch cable (VB-Cable / VoiceMeeter / BlackHole) detected yet. Install VB-Cable (or reboot if you just installed it) and click Refresh again."
+      );
+    }
+  };
+
+  const handleOpenVbCableWebsite = async () => {
+    const msg = await runCmd<string>("open_vb_cable_website");
+    if (msg) setNoticeMsg(msg);
+  };
+
+  const handleTriggerTestTone = async () => {
+    const snap = await runCmd<EngineSnapshotDto>("trigger_broadcast_test_tone");
+    if (snap) {
+      setSnapshot(snap);
+      setNoticeMsg("Playing 2-second studio-safe (-12 dBFS) Left -> Right check pulse into Master & OBS.");
+    }
+  };
+
+  const handleSetMonitorConfig = async (patch: MonitorConfigPatch) => {
+    const snap = await runCmd<EngineSnapshotDto>("set_monitor_config", { ...patch });
+    if (snap) setSnapshot(snap);
   };
 
   const handleCreateSession = async () => {
@@ -223,6 +309,51 @@ export const App: React.FC = () => {
     }
   };
 
+  const platform = driverStatus?.platform ?? "";
+  const isWin = platform === "windows";
+  const isMac = platform === "macos";
+
+  const matchedMonitorDevice = devices.outputs.find(
+    (d) => d.id === selectedOutput || (selectedOutput === "default" && d.is_default)
+  );
+  const monitorOutputLabel = matchedMonitorDevice
+    ? matchedMonitorDevice.name
+    : selectedOutput === "default"
+      ? "System Default Output"
+      : selectedOutput;
+
+  const topbarMonitorLabel = snapshot.monitor_muted
+    ? "Mon: MUTED"
+    : snapshot.monitor_feedback_blocked
+      ? "Mon: Guarded"
+      : snapshot.monitor_mode === "master_mix"
+        ? "Mon: Master Mix"
+        : snapshot.monitor_mode === "custom_mix"
+          ? "Mon: Custom"
+          : "Mon: Partner";
+
+  const shortBroadcastName =
+    snapshot.broadcast_output_kind === "vb_cable"
+      ? "VB-Cable"
+      : snapshot.broadcast_output_kind === "voicemeeter"
+        ? "VoiceMeeter"
+        : snapshot.broadcast_output_kind === "blackhole"
+          ? "BlackHole"
+          : snapshot.broadcast_output_kind === "b2b_master"
+            ? "B2B Master"
+            : snapshot.broadcast_output_kind === "standard_output"
+              ? snapshot.broadcast_output_name.slice(0, 18)
+              : isMac
+                ? "B2B Master"
+                : "Off";
+
+  const topbarBroadcastLabel =
+    snapshot.broadcast_output_kind !== "none"
+      ? `OBS Feed: ${shortBroadcastName}${snapshot.livestream_audio_active ? " • LIVE" : ""}`
+      : isMac
+        ? `B2B Master: ${snapshot.livestream_audio_active ? "LIVE" : "IDLE"}`
+        : "OBS Feed: Off";
+
   const topbarBpm =
     snapshot.sync_bpm > 0
       ? snapshot.sync_bpm
@@ -253,9 +384,36 @@ export const App: React.FC = () => {
           {snapshot.recording_active && (
             <span className="pill rec">● REC 3-TRACK</span>
           )}
-          <span className={`pill ${snapshot.livestream_audio_active ? "ok" : ""}`}>
-            B2B Master: {snapshot.livestream_audio_active ? "LIVE" : "IDLE"}
-          </span>
+          <button
+            type="button"
+            className={`pill pill-btn ${
+              snapshot.broadcast_feedback_blocked
+                ? "rec"
+                : snapshot.livestream_audio_active
+                  ? "ok"
+                  : ""
+            }`}
+            onClick={() => jumpToWizardStep(4)}
+            title="Configure Master Broadcast Output for OBS Studio"
+          >
+            {topbarBroadcastLabel}
+          </button>
+          <button
+            type="button"
+            className={`pill pill-btn ${
+              snapshot.monitor_feedback_blocked
+                ? "rec"
+                : snapshot.monitor_muted
+                  ? "warn"
+                  : snapshot.monitor_mode === "master_mix"
+                    ? "ok"
+                    : ""
+            }`}
+            onClick={() => setTab("mixer")}
+            title="Switch Local Booth Monitoring (Partner Only / Master Mix / Custom)"
+          >
+            {topbarMonitorLabel}
+          </button>
           <span className={`pill ${snapshot.transport_state === "Connected" ? "ok" : ""}`}>
             {snapshot.transport_state}
             {snapshot.rtt_ms !== null ? ` • RTT ${snapshot.rtt_ms.toFixed(0)} ms` : ""}
@@ -423,11 +581,16 @@ export const App: React.FC = () => {
             {/* Direct Master Mixer access on Main Screen (Section 12.3) */}
             <MasterMixerPanel
               snapshot={snapshot}
+              platform={platform}
+              monitorOutputLabel={monitorOutputLabel}
               onSetChannel={(idx, patch) => {
                 void runCmd("set_mixer_channel", { channelIndex: idx, ...patch });
               }}
               onSetMaster={(patch) => {
                 void runCmd("set_mixer_master", patch);
+              }}
+              onSetMonitorConfig={(patch) => {
+                void handleSetMonitorConfig(patch);
               }}
               onClearClips={() => {
                 void runCmd("clear_clip_indicators");
@@ -442,6 +605,11 @@ export const App: React.FC = () => {
                 const dir = await runCmd<string>("stop_multitrack_recording");
                 if (dir) setNoticeMsg(`Saved 3-track recording in ${dir}`);
               }}
+              onTriggerTestTone={() => {
+                void handleTriggerTestTone();
+              }}
+              onChangeMonitorOutput={() => jumpToWizardStep(1)}
+              onChangeBroadcastOutput={() => jumpToWizardStep(4)}
             />
           </div>
         )}
@@ -455,15 +623,29 @@ export const App: React.FC = () => {
             driverBusy={driverBusy}
             selectedInput={selectedInput}
             selectedOutput={selectedOutput}
+            selectedBroadcastOutput={selectedBroadcastOutput}
+            monitorOutputLabel={monitorOutputLabel}
             preferredDjApp={preferredDjApp}
+            initialStep={wizardJumpStep}
+            stepRequestNonce={wizardJumpNonce}
             onSelectDjApp={handleSelectDjApp}
             onSelectDevices={(inId, outId) => {
-              setSelectedInput(inId);
-              setSelectedOutput(outId);
-              void runCmd("set_audio_devices", { inputId: inId, outputId: outId });
+              void handleSelectDevices(inId, outId);
             }}
-            onSetRemoteMonitorGain={(gainDb) => {
-              void runCmd("set_remote_monitor_gain", { gainDb });
+            onSelectBroadcastOutput={(outId) => {
+              void handleSelectBroadcastOutput(outId);
+            }}
+            onAutoDetectVirtualCable={() => {
+              void handleAutoDetectVirtualCable();
+            }}
+            onOpenVbCableWebsite={() => {
+              void handleOpenVbCableWebsite();
+            }}
+            onTriggerTestTone={() => {
+              void handleTriggerTestTone();
+            }}
+            onSetMonitorConfig={(patch) => {
+              void handleSetMonitorConfig(patch);
             }}
             onSetProfile={(profile) => {
               void runCmd("set_quality_profile", { profile });
@@ -485,11 +667,16 @@ export const App: React.FC = () => {
         {tab === "mixer" && (
           <MasterMixerPanel
             snapshot={snapshot}
+            platform={platform}
+            monitorOutputLabel={monitorOutputLabel}
             onSetChannel={(idx, patch) => {
               void runCmd("set_mixer_channel", { channelIndex: idx, ...patch });
             }}
             onSetMaster={(patch) => {
               void runCmd("set_mixer_master", patch);
+            }}
+            onSetMonitorConfig={(patch) => {
+              void handleSetMonitorConfig(patch);
             }}
             onClearClips={() => {
               void runCmd("clear_clip_indicators");
@@ -504,6 +691,11 @@ export const App: React.FC = () => {
               const dir = await runCmd<string>("stop_multitrack_recording");
               if (dir) setNoticeMsg(`Saved 3-track recording in ${dir}`);
             }}
+            onTriggerTestTone={() => {
+              void handleTriggerTestTone();
+            }}
+            onChangeMonitorOutput={() => jumpToWizardStep(1)}
+            onChangeBroadcastOutput={() => jumpToWizardStep(4)}
           />
         )}
 
@@ -511,7 +703,7 @@ export const App: React.FC = () => {
           <SyncPanel
             snapshot={snapshot}
             compatibility={compatibility}
-            platform={driverStatus?.platform ?? "macos"}
+            platform={platform}
             preferredDjApp={preferredDjApp}
             onSelectDjApp={handleSelectDjApp}
             onToggleLink={async (enabled) => {
@@ -611,77 +803,108 @@ export const App: React.FC = () => {
             </div>
 
             <div className="card">
-              <h2>Virtual Audio Device &amp; Privacy</h2>
+              <h2>Broadcast Output &amp; Privacy</h2>
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                <div
-                  className={
-                    snapshot.b2b_master_installed
-                      ? "pill ok"
-                      : driverStatus?.platform === "linux"
-                        ? "pill"
-                        : "warn-banner"
-                  }
-                >
-                  B2B Master Driver:{" "}
-                  {snapshot.b2b_master_installed
-                    ? "Installed & Ready"
-                    : driverStatus?.platform === "linux"
-                      ? "Linux Shared-Memory / PipeWire Mode"
-                      : "Not Installed"}
-                </div>
-                {driverStatus && (
-                  <p style={{ fontSize: 12.5, color: "var(--text-secondary)", margin: 0 }}>
-                    {driverStatus.message}
-                  </p>
-                )}
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
-                  {driverStatus?.platform !== "linux" && (
-                    <button
-                      type="button"
-                      className="btn primary"
-                      disabled={driverBusy || !driverStatus?.can_install}
-                      onClick={() =>
-                        void handleDriverAction(
-                          snapshot.b2b_master_installed ? "repair" : "install"
-                        )
+                {platform === "" ? (
+                  <div className="pill">Detecting operating system audio backend...</div>
+                ) : isWin ? (
+                  <>
+                    <div
+                      className={
+                        snapshot.broadcast_output_active
+                          ? "pill ok"
+                          : snapshot.broadcast_feedback_blocked
+                            ? "pill rec"
+                            : "pill"
                       }
                     >
-                      {driverBusy
-                        ? "Running Driver Setup..."
-                        : snapshot.b2b_master_installed
-                          ? "Repair B2B Master Driver"
-                          : "Install B2B Master Driver"}
-                    </button>
-                  )}
-                  {driverStatus?.can_uninstall && (
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={driverBusy}
-                      onClick={() => void handleDriverAction("uninstall")}
+                      Windows Master Broadcast: {snapshot.broadcast_output_name}
+                    </div>
+                    <p style={{ fontSize: 12.5, color: "var(--text-secondary)", margin: 0 }}>
+                      Windows uses B2B Connect&apos;s zero-driver{" "}
+                      <strong>Master Broadcast Output</strong> (Secure Boot stays ON — no unsigned{" "}
+                      <code>.sys</code> kernel driver needed). Pair with free signed{" "}
+                      <strong>VB-Cable</strong> or OBS&apos;s built-in{" "}
+                      <strong>Application Audio Capture</strong>.
+                    </p>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={() => jumpToWizardStep(4)}
+                      >
+                        Configure Broadcast Output -&gt;
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void handleOpenVbCableWebsite()}
+                      >
+                        Get Free VB-Cable -&gt;
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void handleAutoDetectVirtualCable()}
+                      >
+                        Refresh &amp; Auto-Detect
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div
+                      className={
+                        snapshot.b2b_master_installed
+                          ? "pill ok"
+                          : !isMac
+                            ? "pill"
+                            : "warn-banner"
+                      }
                     >
-                      Uninstall Driver
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={driverBusy}
-                    onClick={() => void refreshDriverStatus()}
-                  >
-                    Refresh Status
-                  </button>
-                </div>
-                <p style={{ fontSize: 12, color: "var(--text-secondary)", margin: 0 }}>
-                  <strong>Windows:</strong> Official releases bundle{" "}
-                  <code>B2BMaster-Driver-Setup.exe</code> inside the 1-click Windows{" "}
-                  <code>.exe</code> installer (signed via Microsoft Partner Center; never disables
-                  Secure Boot).
-                  <br />
-                  <strong>macOS:</strong> Official releases include{" "}
-                  <code>B2BMaster-macOS.pkg</code> for <code>/Library/Audio/Plug-Ins/HAL</code>{" "}
-                  (Apple Developer ID signed &amp; notarized).
-                </p>
+                      B2B Master Virtual Device:{" "}
+                      {snapshot.b2b_master_installed
+                        ? "Installed & Ready"
+                        : !isMac
+                          ? "Linux Shared-Memory / PipeWire Mode"
+                          : "Not Installed"}
+                    </div>
+                    {driverStatus && (
+                      <p style={{ fontSize: 12.5, color: "var(--text-secondary)", margin: 0 }}>
+                        {driverStatus.message}
+                      </p>
+                    )}
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+                      {isMac && (
+                        <button
+                          type="button"
+                          className="btn primary"
+                          disabled={driverBusy || !driverStatus?.can_install}
+                          onClick={() =>
+                            void handleDriverAction(
+                              snapshot.b2b_master_installed ? "repair" : "install"
+                            )
+                          }
+                        >
+                          {driverBusy
+                            ? "Running Driver Setup..."
+                            : snapshot.b2b_master_installed
+                              ? "Repair B2B Master Driver"
+                              : "Install B2B Master Driver"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={driverBusy}
+                        onClick={() => void refreshDriverStatus()}
+                      >
+                        Refresh Status
+                      </button>
+                    </div>
+                  </>
+                )}
+
                 <p style={{ fontSize: 12, color: "var(--text-muted)", margin: 0 }}>
                   Privacy Guarantee: All media is DTLS-SRTP encrypted. Local preferences stay strictly
                   on your machine. B2B Connect never scans your music library, never uploads local

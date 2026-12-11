@@ -4,16 +4,17 @@
 //! All network I/O (`create_b2b_session`, `join_b2b_session`) and disk I/O
 //! (`start_multitrack_recording`, `stop_multitrack_recording`, `disconnect_session`) run
 //! asynchronously on Tauri's blocking pool so the WebView UI thread never freezes.
-//! Mixer faders, mute/solo, limiter toggle, and monitor gain update lock-free atomics directly.
+//! Mixer faders, mute/solo, limiter toggle, and Booth Monitor controls update lock-free atomics directly.
 
 use crate::driver_installer::{
     inspect_driver_installer, launch_driver_installer as run_driver_installer,
-    DriverInstallerStatusDto,
+    open_vb_cable_website as open_vb_cable_url, DriverInstallerStatusDto,
 };
 use crate::preferences::DesktopPreferences;
 use crate::state::{
-    AudioDeviceCmd, DesktopEngineState, DeviceDto, DiagnosticDto, DjCompatDto, EngineSnapshotDto,
+    DesktopEngineState, DeviceDto, DiagnosticDto, DjCompatDto, EngineSnapshotDto,
 };
+use b2b_audio_playback::MonitorSourceMode;
 use b2b_audio_protocol::AudioQualityProfile;
 use b2b_sync_protocol::{SyncMode, SyncRole};
 use serde::Serialize;
@@ -92,8 +93,11 @@ pub async fn launch_driver_installer(
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = flag_guard;
         let res = run_driver_installer(&action, &st.log);
-        let installed = b2b_virtual_audio::is_b2b_master_device_installed();
-        st.b2b_master_installed.store(installed, Ordering::Relaxed);
+        #[cfg(not(target_os = "windows"))]
+        {
+            let installed = b2b_virtual_audio::is_b2b_master_device_installed();
+            st.b2b_master_installed.store(installed, Ordering::Relaxed);
+        }
         res
     })
     .await
@@ -101,30 +105,44 @@ pub async fn launch_driver_installer(
 }
 
 #[tauri::command]
+pub async fn open_vb_cable_website(
+    state: State<'_, Arc<DesktopEngineState>>,
+) -> Result<String, String> {
+    let log = state.log.clone();
+    tauri::async_runtime::spawn_blocking(move || open_vb_cable_url(&log))
+        .await
+        .map_err(|e| format!("browser launcher worker failed: {}", e))?
+}
+
+#[tauri::command]
 pub fn set_audio_devices(
     state: State<'_, Arc<DesktopEngineState>>,
     input_id: String,
     output_id: String,
-) -> Result<(), String> {
-    *state.selected_input_id.lock().unwrap() = input_id.clone();
-    *state.selected_output_id.lock().unwrap() = output_id.clone();
-    if let Ok(tx) = state.audio_cmd_tx.lock() {
-        let _ = tx.send(AudioDeviceCmd::SetDevices {
-            input_id: input_id.clone(),
-            output_id: output_id.clone(),
-        });
-    }
-    let in_copy = input_id.clone();
-    let out_copy = output_id.clone();
-    state.update_preferences(|p| {
-        p.selected_input_id = in_copy;
-        p.selected_output_id = out_copy;
-    });
-    state.log.info(
-        "audio",
-        format!("Selected capture='{}', monitor='{}'", input_id, output_id),
-    );
-    Ok(())
+) -> Result<EngineSnapshotDto, String> {
+    Ok(state.set_audio_devices(input_id, output_id))
+}
+
+#[tauri::command]
+pub fn set_broadcast_output(
+    state: State<'_, Arc<DesktopEngineState>>,
+    output_id: String,
+) -> Result<EngineSnapshotDto, String> {
+    Ok(state.set_broadcast_output(output_id))
+}
+
+#[tauri::command]
+pub fn auto_detect_virtual_cable(
+    state: State<'_, Arc<DesktopEngineState>>,
+) -> Result<Option<DeviceDto>, String> {
+    Ok(state.auto_detect_and_select_virtual_cable())
+}
+
+#[tauri::command]
+pub fn trigger_broadcast_test_tone(
+    state: State<'_, Arc<DesktopEngineState>>,
+) -> Result<EngineSnapshotDto, String> {
+    state.trigger_broadcast_test_tone()
 }
 
 #[tauri::command]
@@ -284,9 +302,67 @@ pub fn set_remote_monitor_gain(
     state: State<'_, Arc<DesktopEngineState>>,
     gain_db: f32,
 ) -> Result<(), String> {
-    // Shared Arc<MonitorControls> updates live playback worker lock-free!
+    // Shared Arc<MonitorControls> updates live playback worker lock-free (zero fsync, zero active_runtime lock)!
     state.monitor_ctrl.set_remote_gain_db(gain_db);
+    state.update_preferences_debounced(|p| p.monitor_remote_gain_db = gain_db.clamp(-96.0, 12.0));
+    let _ = state.patch_cached_monitor_snapshot();
     Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn set_monitor_config(
+    state: State<'_, Arc<DesktopEngineState>>,
+    mode: Option<String>,
+    remote_gain_db: Option<f32>,
+    local_gain_db: Option<f32>,
+    master_gain_db: Option<f32>,
+    hear_remote: Option<bool>,
+    hear_local: Option<bool>,
+    muted: Option<bool>,
+) -> Result<EngineSnapshotDto, String> {
+    if let Some(ref m) = mode {
+        let parsed = MonitorSourceMode::from_str_name(m)
+            .ok_or_else(|| format!("unknown monitor mode '{}'", m))?;
+        state.monitor_ctrl.set_mode(parsed);
+    }
+    if let Some(g) = remote_gain_db {
+        state.monitor_ctrl.set_remote_gain_db(g);
+    }
+    if let Some(g) = local_gain_db {
+        state.monitor_ctrl.set_local_monitor_gain_db(g);
+    }
+    if let Some(g) = master_gain_db {
+        state.monitor_ctrl.set_master_monitor_gain_db(g);
+    }
+    if let Some(hr) = hear_remote {
+        state.monitor_ctrl.set_hear_remote(hr);
+    }
+    if let Some(hl) = hear_local {
+        state.monitor_ctrl.set_hear_local(hl);
+    }
+    if let Some(m) = muted {
+        state.monitor_ctrl.set_muted(m);
+    }
+
+    // Queue debounced background preference persistence (zero UI fsync during 60 Hz fader drags!)
+    let saved_mode = state.monitor_ctrl.mode().as_str().to_string();
+    let saved_rem = state.monitor_ctrl.remote_gain_db();
+    let saved_loc = state.monitor_ctrl.local_monitor_gain_db();
+    let saved_mst = state.monitor_ctrl.master_monitor_gain_db();
+    let saved_hr = state.monitor_ctrl.is_hear_remote();
+    let saved_hl = state.monitor_ctrl.is_hear_local();
+    state.update_preferences_debounced(|p| {
+        p.monitor_mode = saved_mode;
+        p.monitor_remote_gain_db = saved_rem;
+        p.monitor_local_gain_db = saved_loc;
+        p.monitor_master_gain_db = saved_mst;
+        p.monitor_hear_remote = saved_hr;
+        p.monitor_hear_local = saved_hl;
+    });
+
+    // Patch leaf cached_snapshot directly — NEVER locks active_runtime on slider drags!
+    Ok(state.patch_cached_monitor_snapshot())
 }
 
 #[tauri::command]

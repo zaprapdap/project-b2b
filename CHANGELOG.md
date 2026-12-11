@@ -2,6 +2,14 @@
 
 All notable changes to **B2B Connect** are documented in this file.
 
+## [0.3.0] — 2026-12-10
+
+### Zero-Driver Windows Master Broadcast Output & 3-Mode Local Booth Monitoring
+- **Retired Unsigned Windows Kernel Driver (`B2BMaster.sys`) — 100% Secure Boot Safe:** Removed the custom unsigned Windows `.sys` kernel driver requirement and NSIS driver hooks (`apps/desktop/src-tauri/tauri.windows.conf.json`, `driver_installer.rs`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `drivers/windows/README.md`) while keeping macOS's user-space `B2BMaster.driver` Core Audio HAL plug-in intact.
+- **Dedicated Master Broadcast Output (WASAPI / Core Audio / ALSA) (`crates/audio-playback`, `apps/desktop`):** Added an independent lock-free `BroadcastStreamHandle` audio thread that sends the combined 48 kHz stereo Master Mix to any OS playback device—auto-detecting free, Microsoft-signed **VB-Cable** (`CABLE Input`) or **VoiceMeeter** (never bundled, 100% `GPL-3.0-or-later` clean) with a guided download link + 1-click **Refresh & Auto-Detect**, or working with zero extra installs via any spare playback output or OBS Studio **Application Audio Capture**.
+- **3-Mode Local Booth Monitoring (`Partner Only` / `Master Mix` / `Custom Mix`) (`crates/audio-playback`, `apps/desktop`):** Upgraded `MonitorControls` + `PlaybackStreamHandle::spawn_booth_monitor` with click-free 5 ms smoothed mode switching and independent partner/local/master levels (persisted locally), shared across both the **Master Mixer** and **Audio Wizard Step 2** (`BoothMonitorCard.tsx`). Enables instant solo soundchecks and auditioning the exact post-fader/post-limiter Master Mix without altering OBS or 3-track recording.
+- **Automatic Feedback-Loop Protection & Studio-Safe OBS Check Pulse:** Added real-time loopback endpoint matching (`is_loopback_feedback_conflict`) that hard-mutes local/master monitoring and broadcast output whenever a `[WASAPI Loopback]` capture targets the same playback device, plus a studio-safe `-12 dBFS` 2-second Left -> Right **`Test OBS Feed`** check pulse (interlocked off during live sessions), dynamic device-aware Step 6 OBS checklists, clickable top-bar Monitor/Broadcast pills, and automatic GitHub Release asset attachment in `release.yml`.
+
 ## [0.2.0] — 2026-12-10
 
 ### Live Ableton Link WAN BPM Sync & First-Class Algoriddim djay Pro Support

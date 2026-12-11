@@ -17,6 +17,15 @@ pub struct DesktopPreferences {
     pub preferred_dj_app: String,
     pub selected_input_id: String,
     pub selected_output_id: String,
+    /// Dedicated Master Broadcast Output device ID (`"auto"`, `"none"`, or an OS output ID).
+    pub selected_broadcast_output_id: String,
+    /// Local booth monitor source mode: `"partner_only"`, `"master_mix"`, or `"custom_mix"`.
+    pub monitor_mode: String,
+    pub monitor_remote_gain_db: f32,
+    pub monitor_local_gain_db: f32,
+    pub monitor_master_gain_db: f32,
+    pub monitor_hear_remote: bool,
+    pub monitor_hear_local: bool,
     pub quality_profile: String,
     pub recording_dir: Option<String>,
     pub recording_format: String,
@@ -34,6 +43,17 @@ impl Default for DesktopPreferences {
             preferred_dj_app: "djay_pro".to_string(),
             selected_input_id: "default".to_string(),
             selected_output_id: "default".to_string(),
+            selected_broadcast_output_id: if cfg!(target_os = "windows") {
+                "auto".to_string()
+            } else {
+                "none".to_string()
+            },
+            monitor_mode: "partner_only".to_string(),
+            monitor_remote_gain_db: 0.0,
+            monitor_local_gain_db: 0.0,
+            monitor_master_gain_db: 0.0,
+            monitor_hear_remote: true,
+            monitor_hear_local: false,
             quality_profile: "performance".to_string(),
             recording_dir: None,
             recording_format: "wav_float32".to_string(),

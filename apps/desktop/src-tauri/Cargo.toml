@@ -1,6 +1,6 @@
 [package]
 name = "b2b-connect-desktop"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "B2B Connect Desktop Application (Tauri 2 Shell)"
