@@ -105,6 +105,8 @@ pub struct MonitorControls {
     local_passthrough_gain_bits: AtomicU32,
     local_monitor_gain_bits: AtomicU32,
     master_monitor_gain_bits: AtomicU32,
+    partner_voice_gain_bits: AtomicU32,
+    partner_voice_muted: AtomicBool,
     hear_remote: AtomicBool,
     hear_local: AtomicBool,
     feedback_guard_active: AtomicBool,
@@ -122,6 +124,8 @@ impl MonitorControls {
             // Booth Monitor local & master gains default to unity (0.0 dB) when activated by mode/toggle.
             local_monitor_gain_bits: AtomicU32::new(1.0f32.to_bits()),
             master_monitor_gain_bits: AtomicU32::new(1.0f32.to_bits()),
+            partner_voice_gain_bits: AtomicU32::new(1.0f32.to_bits()),
+            partner_voice_muted: AtomicBool::new(false),
             hear_remote: AtomicBool::new(true),
             hear_local: AtomicBool::new(false),
             feedback_guard_active: AtomicBool::new(false),
@@ -193,6 +197,28 @@ impl MonitorControls {
 
     pub fn master_monitor_gain_db(&self) -> f32 {
         linear_to_db(self.master_monitor_gain_linear())
+    }
+
+    pub fn set_partner_voice_gain_db(&self, db: f32) {
+        let lin = db_to_linear(db.clamp(-60.0, 12.0));
+        self.partner_voice_gain_bits
+            .store(lin.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn partner_voice_gain_linear(&self) -> f32 {
+        f32::from_bits(self.partner_voice_gain_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn partner_voice_gain_db(&self) -> f32 {
+        linear_to_db(self.partner_voice_gain_linear())
+    }
+
+    pub fn set_partner_voice_muted(&self, muted: bool) {
+        self.partner_voice_muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn is_partner_voice_muted(&self) -> bool {
+        self.partner_voice_muted.load(Ordering::Relaxed)
     }
 
     pub fn set_hear_remote(&self, enabled: bool) {
@@ -268,8 +294,9 @@ impl PlaybackSink for Box<dyn PlaybackSink> {
 }
 
 /// Single lockstep audio frame fed into [`PlaybackStreamHandle::spawn_booth_monitor`].
-/// Packing all three stereo sources into one SPSC ring makes inter-stream phase drift
-/// between remote partner, local booth, and Master Mix mathematically impossible.
+/// Packing remote music, local booth music, booth-safe Master Mix (excluding local voice),
+/// and remote partner talkback voice into one SPSC ring makes inter-stream phase drift
+/// and voice doubling mathematically impossible.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BoothFrame {
     pub remote_l: f32,
@@ -278,6 +305,8 @@ pub struct BoothFrame {
     pub local_r: f32,
     pub master_l: f32,
     pub master_r: f32,
+    pub voice_l: f32,
+    pub voice_r: f32,
 }
 
 /// Dedicated real-time monitoring playback worker draining lock-free ring buffers, applying
@@ -439,6 +468,7 @@ impl PlaybackStreamHandle {
                 let mut cur_remote = 0.0f32;
                 let mut cur_local = 0.0f32;
                 let mut cur_master = 0.0f32;
+                let mut cur_voice = 0.0f32;
                 let smooth_coeff = 1.0 - (-1.0 / (0.005 * INTERNAL_SAMPLE_RATE as f32)).exp();
 
                 while !stop_clone.load(Ordering::Relaxed) {
@@ -466,6 +496,11 @@ impl PlaybackStreamHandle {
 
                     let muted = ctrl_clone.is_muted();
                     let guarded = ctrl_clone.is_feedback_guard_active();
+                    let target_voice = if muted || ctrl_clone.is_partner_voice_muted() {
+                        0.0
+                    } else {
+                        ctrl_clone.partner_voice_gain_linear()
+                    };
                     let (target_remote, target_local, target_master) = if muted {
                         (0.0, 0.0, 0.0)
                     } else {
@@ -501,15 +536,26 @@ impl PlaybackStreamHandle {
                         cur_remote += smooth_coeff * (target_remote - cur_remote);
                         cur_local += smooth_coeff * (target_local - cur_local);
                         cur_master += smooth_coeff * (target_master - cur_master);
+                        cur_voice += smooth_coeff * (target_voice - cur_voice);
                         let i = frame * 2;
                         let out_l = bf.remote_l * cur_remote
                             + bf.local_l * cur_local
-                            + bf.master_l * cur_master;
+                            + bf.master_l * cur_master
+                            + bf.voice_l * cur_voice;
                         let out_r = bf.remote_r * cur_remote
                             + bf.local_r * cur_local
-                            + bf.master_r * cur_master;
-                        mix_buf[i] = out_l.clamp(-1.0, 1.0);
-                        mix_buf[i + 1] = out_r.clamp(-1.0, 1.0);
+                            + bf.master_r * cur_master
+                            + bf.voice_r * cur_voice;
+                        mix_buf[i] = if out_l.is_finite() {
+                            out_l.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        mix_buf[i + 1] = if out_r.is_finite() {
+                            out_r.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
                     }
 
                     let out_slice = if let Some(ref mut rs) = resampler {
@@ -835,6 +881,8 @@ mod tests {
                 local_r: 0.4,
                 master_l: 0.8,
                 master_r: 0.8, // 0.8 * 0.5 = 0.4
+                voice_l: 0.0,
+                voice_r: 0.0,
             };
             2048
         ];
@@ -876,6 +924,8 @@ mod tests {
                 local_r: 0.4,
                 master_l: 0.9,
                 master_r: 0.9,
+                voice_l: 0.0,
+                voice_r: 0.0,
             };
             2048
         ];
@@ -901,6 +951,80 @@ mod tests {
     }
 
     #[test]
+    fn booth_monitor_mixes_partner_talkback_voice_cleanly_in_master_and_partner_modes() {
+        let (mut tx, rx) = spsc_ring_buffer::<BoothFrame>(8192);
+        let controls = MonitorControls::new();
+        controls.set_mode(MonitorSourceMode::MasterMix);
+        controls.set_master_monitor_gain_db(-6.0206); // 0.5x
+        controls.set_partner_voice_gain_db(-6.0206); // 0.5x
+
+        tx.push_slice(&vec![
+            BoothFrame {
+                remote_l: 0.0,
+                remote_r: 0.0,
+                local_l: 0.0,
+                local_r: 0.0,
+                master_l: 0.4, // 0.2
+                master_r: 0.4,
+                voice_l: 0.6, // 0.3 -> sum 0.5
+                voice_r: 0.6,
+            };
+            2048
+        ]);
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink = CollectorSink {
+            rate: 48_000,
+            captured: Arc::clone(&captured),
+        };
+        let mut handle =
+            PlaybackStreamHandle::spawn_booth_monitor(sink, rx, Arc::clone(&controls));
+        thread::sleep(Duration::from_millis(50));
+        handle.stop();
+
+        let out = captured.lock().unwrap();
+        assert!(out.len() >= 2000);
+        assert!(
+            (out[1800] - 0.5).abs() < 0.03,
+            "MasterMix + Partner Voice expected ~0.5, got {}",
+            out[1800]
+        );
+
+        // Partner voice mute must silence voice while keeping music audible
+        let (mut tx2, rx2) = spsc_ring_buffer::<BoothFrame>(8192);
+        let controls2 = MonitorControls::new();
+        controls2.set_mode(MonitorSourceMode::PartnerOnly);
+        controls2.set_partner_voice_muted(true);
+        tx2.push_slice(&vec![
+            BoothFrame {
+                remote_l: 0.25,
+                remote_r: 0.25,
+                voice_l: 0.5,
+                voice_r: 0.5,
+                ..BoothFrame::default()
+            };
+            2048
+        ]);
+        let captured2 = Arc::new(Mutex::new(Vec::new()));
+        let sink2 = CollectorSink {
+            rate: 48_000,
+            captured: Arc::clone(&captured2),
+        };
+        let mut handle2 =
+            PlaybackStreamHandle::spawn_booth_monitor(sink2, rx2, Arc::clone(&controls2));
+        thread::sleep(Duration::from_millis(50));
+        handle2.stop();
+
+        let out2 = captured2.lock().unwrap();
+        assert!(out2.len() >= 2000);
+        assert!(
+            (out2[1800] - 0.25).abs() < 0.03,
+            "Partner voice muted expected ~0.25 remote music only, got {}",
+            out2[1800]
+        );
+    }
+
+    #[test]
     fn booth_monitor_feedback_guard_hard_mutes_master_and_local_passthrough() {
         let (mut tx, rx) = spsc_ring_buffer::<BoothFrame>(8192);
         let controls = MonitorControls::new();
@@ -916,6 +1040,8 @@ mod tests {
                 local_r: 0.7,
                 master_l: 0.9,
                 master_r: 0.9,
+                voice_l: 0.0,
+                voice_r: 0.0,
             };
             2048
         ]);

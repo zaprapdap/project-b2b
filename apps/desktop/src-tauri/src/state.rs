@@ -11,7 +11,10 @@ use b2b_audio_capture::{
     diagnose_capture_setup, enumerate_input_devices, AudioInputDevice, CaptureConfig, CaptureError,
     CaptureStreamHandle,
 };
-use b2b_audio_engine::{spsc_ring_buffer, RingConsumer, RingProducer};
+use b2b_audio_engine::{
+    soft_limit_broadcast_sample, spsc_ring_buffer, MusicAutoDucker, NoiseGatePreset, RingConsumer,
+    RingProducer, TalkbackControls, VoiceConditioner,
+};
 use b2b_audio_mixer::{ChannelControls, MasterControls, MasterMixer};
 use b2b_audio_playback::broadcast::{
     classify_broadcast_output, detect_preferred_virtual_cable_safe, generate_obs_test_pulse_block,
@@ -22,7 +25,9 @@ use b2b_audio_playback::{
     enumerate_output_devices, open_playback_sink, AudioOutputDevice, BoothFrame,
     BroadcastStreamHandle, MonitorControls, MonitorSourceMode, PlaybackStreamHandle,
 };
-use b2b_audio_protocol::{AudioQualityProfile, StereoMeterSnapshot, INTERNAL_SAMPLE_RATE};
+use b2b_audio_protocol::{
+    AudioQualityProfile, StereoMeterSnapshot, INTERNAL_SAMPLE_RATE, METER_FLOOR_DBFS,
+};
 use b2b_dj_integrations::{dj_compatibility_matrix, AbletonLinkBridge, AbletonLinkState};
 use b2b_network_engine::{ConnectionType, NetworkMetrics, TransportState};
 use b2b_node::{
@@ -138,11 +143,32 @@ pub struct EngineSnapshotDto {
     pub monitor_feedback_blocked: bool,
     pub monitor_loopback_conflict: bool,
 
+    // DJ Booth Talkback & Toggleable On-Air Broadcast Mic
+    pub mic_device_id: String,
+    pub mic_device_name: String,
+    pub mic_stream_open: bool,
+    pub mic_same_as_dj_input: bool,
+    pub talkback_mode: String,
+    pub talkback_ptt_active: bool,
+    pub talkback_on_air: bool,
+    pub talkback_allow_partner_on_air: bool,
+    pub talkback_ducking_enabled: bool,
+    pub talkback_gate_preset: String,
+    pub talkback_mic_gain_db: f32,
+    pub talkback_partner_gain_db: f32,
+    pub talkback_partner_muted: bool,
+    pub talkback_local_speaking: bool,
+    pub talkback_local_level_db: f32,
+    pub talkback_partner_speaking: bool,
+    pub talkback_partner_on_air: bool,
+    pub talkback_partner_level_db: f32,
+    pub talkback_ducking_gr_db: f32,
+
     pub recording_active: bool,
     pub recording_format: String,
     pub recording_frames: u64,
 
-    // Zero-driver Master Broadcast Output (Windows) + native B2B Master HAL (macOS)
+    // Master Broadcast Output (VB-Cable on Windows, BlackHole 2ch on macOS, or OBS App Capture)
     pub b2b_master_installed: bool,
     pub broadcast_output_id: String,
     pub broadcast_output_name: String,
@@ -196,6 +222,10 @@ pub enum AudioDeviceCmd {
     },
     SetBroadcastOutput {
         output_id: String,
+        guard_gen: u64,
+    },
+    SetMicDevice {
+        mic_id: String,
         guard_gen: u64,
     },
 }
@@ -257,6 +287,7 @@ struct RetireBatch {
 /// for O(1) lock-free pointer swap.
 struct DeviceSwap {
     new_capture: Option<Option<LiveCapture>>,
+    new_mic_capture: Option<Option<LiveCapture>>,
     new_playback: Option<Option<LivePlayback>>,
     new_broadcast: Option<Option<LiveBroadcast>>,
     guard_gen: u64,
@@ -274,6 +305,9 @@ pub struct DesktopEngineState {
     pub selected_input_id: Mutex<String>,
     pub selected_output_id: Mutex<String>,
     pub selected_broadcast_output_id: Mutex<String>,
+    pub selected_mic_id: Mutex<String>,
+    pub mic_device_name: Arc<Mutex<String>>,
+    pub mic_stream_open: Arc<AtomicBool>,
     pub cached_inputs: Arc<Mutex<Vec<AudioInputDevice>>>,
     pub cached_outputs: Arc<Mutex<Vec<AudioOutputDevice>>>,
     pub broadcast_meta: Arc<Mutex<BroadcastRoutingMeta>>,
@@ -288,11 +322,12 @@ pub struct DesktopEngineState {
     pub link_bridge: Option<Arc<AbletonLinkBridge>>,
     pub link_state_cache: Arc<Mutex<AbletonLinkState>>,
 
-    // Atomic mixer & monitoring controls remain live and shared across idle & active sessions
+    // Atomic mixer, monitoring, and booth talkback controls remain live across idle & active sessions
     pub dj1_ctrl: Arc<ChannelControls>,
     pub dj2_ctrl: Arc<ChannelControls>,
     pub master_ctrl: Arc<MasterControls>,
     pub monitor_ctrl: Arc<MonitorControls>,
+    pub talkback_ctrl: Arc<TalkbackControls>,
 
     pub active_runtime: Arc<Mutex<Option<B2BPeerRuntime>>>,
     pub idle_mixer: Arc<Mutex<MasterMixer>>,
@@ -335,6 +370,56 @@ fn find_capture_ref<'a>(
         name: matched.name.as_str(),
         is_b2b_master: matched.is_b2b_master,
     })
+}
+
+fn is_same_input_device(mic_id: &str, dj_input_id: &str, inputs: &[AudioInputDevice]) -> bool {
+    let m = mic_id.trim();
+    if m.is_empty() || m.eq_ignore_ascii_case("none") {
+        return false;
+    }
+    let d = dj_input_id.trim();
+    if m.eq_ignore_ascii_case(d) {
+        return true;
+    }
+    let m_resolved = find_capture_ref(m, inputs).map(|r| r.id);
+    let d_resolved = find_capture_ref(d, inputs).map(|r| r.id);
+    matches!((m_resolved, d_resolved), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
+}
+
+fn resolve_mic_display_name(mic_id: &str, inputs: &[AudioInputDevice]) -> String {
+    let trimmed = mic_id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return "Off (No Booth Mic)".into();
+    }
+    find_capture_ref(trimmed, inputs)
+        .map(|r| r.name.to_string())
+        .unwrap_or_else(|| trimmed.to_string())
+}
+
+fn open_live_mic_capture(mic_id: &str, log: &DiagnosticLog) -> Option<LiveCapture> {
+    let trimmed = mic_id.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let (tx, rx) = spsc_ring_buffer::<f32>(16_384);
+    let cfg = CaptureConfig {
+        device_id: trimmed.to_string(),
+        prefer_loopback: false,
+        ..CaptureConfig::default()
+    };
+    match CaptureStreamHandle::open_and_spawn(cfg, tx) {
+        Ok(handle) => {
+            log.info("audio", format!("Opened Booth Talkback mic '{}'", trimmed));
+            Some(LiveCapture { handle, rx })
+        }
+        Err(err) => {
+            log.warn(
+                "audio",
+                format!("Booth Talkback mic '{}' unavailable: {}", trimmed, err),
+            );
+            None
+        }
+    }
 }
 
 fn open_live_capture(
@@ -485,6 +570,7 @@ impl DesktopEngineState {
         let dj2_ctrl = idle_mixer.channel_controls(1).unwrap();
         let master_ctrl = idle_mixer.master_controls();
         let monitor_ctrl = MonitorControls::new();
+        let talkback_ctrl = TalkbackControls::new();
         let log = DiagnosticLog::new(512);
 
         // Load remembered local preferences (zero accounts; env B2B_SIGNALING_URL still wins if set)
@@ -528,6 +614,14 @@ impl DesktopEngineState {
         } else {
             prefs.selected_output_id.clone()
         };
+        let resolved_mic = {
+            let m = prefs.selected_mic_id.trim();
+            if m.is_empty() || m.eq_ignore_ascii_case("none") {
+                "none".to_string()
+            } else {
+                m.to_string()
+            }
+        };
 
         // Hydrate Booth Monitor preferences into lock-free atomics BEFORE opening playback!
         let resolved_mon_mode = MonitorSourceMode::from_str_name(&prefs.monitor_mode)
@@ -538,11 +632,25 @@ impl DesktopEngineState {
         monitor_ctrl.set_master_monitor_gain_db(prefs.monitor_master_gain_db);
         monitor_ctrl.set_hear_remote(prefs.monitor_hear_remote);
         monitor_ctrl.set_hear_local(prefs.monitor_hear_local);
+        monitor_ctrl.set_partner_voice_gain_db(prefs.talkback_partner_gain_db);
 
-        // Enumerate initial inputs & outputs once at startup for safe VB-Cable auto-detect & feedback guards
+        // Hydrate ONLY safe non-live Booth Talkback preferences (always boot Muted & Private!)
+        let resolved_gate = NoiseGatePreset::from_str_name(&prefs.talkback_gate_preset)
+            .unwrap_or(NoiseGatePreset::Booth);
+        talkback_ctrl.set_gate_preset(resolved_gate);
+        talkback_ctrl.set_ducking_enabled(prefs.talkback_ducking_enabled);
+        talkback_ctrl.set_mic_gain_db(prefs.talkback_mic_gain_db);
+        talkback_ctrl.set_partner_voice_gain_db(prefs.talkback_partner_gain_db);
+        talkback_ctrl.reset_live_safety();
+
+        // Enumerate initial inputs & outputs once at startup for safe virtual-cable auto-detect & guards
         let initial_inputs = enumerate_input_devices();
         let initial_outputs = enumerate_output_devices();
         let init_in_ref = find_capture_ref(&resolved_input, &initial_inputs);
+        let init_mic_same = is_same_input_device(&resolved_mic, &resolved_input, &initial_inputs);
+        talkback_ctrl.set_same_device_blocked(init_mic_same);
+        let init_mic_name = resolve_mic_display_name(&resolved_mic, &initial_inputs);
+
         let resolved_broadcast = {
             let raw = prefs.selected_broadcast_output_id.trim();
             if raw.eq_ignore_ascii_case("auto") {
@@ -618,6 +726,9 @@ impl DesktopEngineState {
             resolved_sync_follow,
             prefs.ableton_link_enabled && link_bridge.is_some(),
             &monitor_ctrl,
+            &talkback_ctrl,
+            &resolved_mic,
+            &init_mic_name,
             &init_bc_meta,
             init_bc_conflict,
             init_same_out,
@@ -633,6 +744,9 @@ impl DesktopEngineState {
             selected_input_id: Mutex::new(resolved_input),
             selected_output_id: Mutex::new(resolved_output),
             selected_broadcast_output_id: Mutex::new(resolved_broadcast),
+            selected_mic_id: Mutex::new(resolved_mic),
+            mic_device_name: Arc::new(Mutex::new(init_mic_name)),
+            mic_stream_open: Arc::new(AtomicBool::new(false)),
             cached_inputs: Arc::new(Mutex::new(initial_inputs)),
             cached_outputs: Arc::new(Mutex::new(initial_outputs)),
             broadcast_meta: Arc::new(Mutex::new(init_bc_meta)),
@@ -648,6 +762,7 @@ impl DesktopEngineState {
             dj2_ctrl,
             master_ctrl,
             monitor_ctrl,
+            talkback_ctrl,
             active_runtime: Arc::new(Mutex::new(None)),
             idle_mixer: Arc::new(Mutex::new(idle_mixer)),
             idle_virtual_master: Arc::new(Mutex::new(VirtualMasterProducer::open_default().ok())),
@@ -744,9 +859,11 @@ impl DesktopEngineState {
                 let mut current_in = String::new();
                 let mut current_out = String::new();
                 let mut current_bc = String::new();
+                let mut current_mic = String::new();
                 let mut cap_open = false;
                 let mut pb_open = false;
                 let mut bc_open = false;
+                let mut mic_open = false;
 
                 loop {
                     let first_cmd = match audio_cmd_rx.recv_timeout(Duration::from_millis(200)) {
@@ -773,6 +890,7 @@ impl DesktopEngineState {
                     let mut do_init = false;
                     let mut pending_dev: Option<(String, String)> = None;
                     let mut pending_bc: Option<String> = None;
+                    let mut pending_mic: Option<String> = None;
                     let mut latest_gen = st.routing_guard_gen.load(Ordering::Acquire);
 
                     let mut absorb = |cmd: AudioDeviceCmd| match cmd {
@@ -794,6 +912,10 @@ impl DesktopEngineState {
                             pending_bc = Some(output_id);
                             latest_gen = latest_gen.max(guard_gen);
                         }
+                        AudioDeviceCmd::SetMicDevice { mic_id, guard_gen } => {
+                            pending_mic = Some(mic_id);
+                            latest_gen = latest_gen.max(guard_gen);
+                        }
                     };
                     absorb(first_cmd);
                     while let Ok(more) = audio_cmd_rx.try_recv() {
@@ -801,23 +923,24 @@ impl DesktopEngineState {
                     }
 
                     // On explicit device change, re-enumerate OS endpoints so "default" & virtual
-                    // cables are 100% up-to-date before checking feedback-loop conflicts.
-                    let (inputs, outputs) = if pending_dev.is_some() || pending_bc.is_some() {
-                        let ins = enumerate_input_devices();
-                        let outs = enumerate_output_devices();
-                        if let Ok(mut g) = st.cached_inputs.lock() {
-                            *g = ins.clone();
-                        }
-                        if let Ok(mut g) = st.cached_outputs.lock() {
-                            *g = outs.clone();
-                        }
-                        (ins, outs)
-                    } else {
-                        (
-                            st.cached_inputs.lock().unwrap().clone(),
-                            st.cached_outputs.lock().unwrap().clone(),
-                        )
-                    };
+                    // cables are 100% up-to-date before checking feedback-loop & mic collisions.
+                    let (inputs, outputs) =
+                        if pending_dev.is_some() || pending_bc.is_some() || pending_mic.is_some() {
+                            let ins = enumerate_input_devices();
+                            let outs = enumerate_output_devices();
+                            if let Ok(mut g) = st.cached_inputs.lock() {
+                                *g = ins.clone();
+                            }
+                            if let Ok(mut g) = st.cached_outputs.lock() {
+                                *g = outs.clone();
+                            }
+                            (ins, outs)
+                        } else {
+                            (
+                                st.cached_inputs.lock().unwrap().clone(),
+                                st.cached_outputs.lock().unwrap().clone(),
+                            )
+                        };
 
                     let target_in = pending_dev
                         .as_ref()
@@ -846,6 +969,13 @@ impl DesktopEngineState {
                             current_bc.clone()
                         }
                     });
+                    let target_mic = pending_mic.clone().unwrap_or_else(|| {
+                        if do_init {
+                            st.selected_mic_id.lock().unwrap().clone()
+                        } else {
+                            current_mic.clone()
+                        }
+                    });
 
                     let in_ref = find_capture_ref(&target_in, &inputs);
                     let mon_conflict =
@@ -854,6 +984,16 @@ impl DesktopEngineState {
                         is_audio_feedback_conflict(in_ref, &target_in, &target_bc, &outputs);
                     let same_out = is_same_playback_device(&target_bc, &target_out, &outputs);
                     let meta = compute_broadcast_meta(&target_bc, &target_in, &inputs, &outputs);
+                    let mic_same_as_dj = is_same_input_device(&target_mic, &target_in, &inputs);
+                    let mic_name = resolve_mic_display_name(&target_mic, &inputs);
+
+                    st.talkback_ctrl.set_same_device_blocked(mic_same_as_dj);
+                    if mic_same_as_dj {
+                        st.talkback_ctrl.reset_live_safety();
+                    }
+                    if let Ok(mut mn) = st.mic_device_name.lock() {
+                        *mn = mic_name;
+                    }
 
                     // Eagerly arm guards BEFORE opening any potentially conflicting stream;
                     // disarming (`false`) is deferred to `b2b-device-reaper` AFTER old handles exit!
@@ -870,14 +1010,41 @@ impl DesktopEngineState {
                     }
 
                     let mut new_capture: Option<Option<LiveCapture>> = None;
+                    let mut new_mic_capture: Option<Option<LiveCapture>> = None;
                     let mut new_playback: Option<Option<LivePlayback>> = None;
                     let mut new_broadcast: Option<Option<LiveBroadcast>> = None;
+
+                    let live_cap_errored = st
+                        .last_capture_error
+                        .lock()
+                        .map(|g| g.is_some())
+                        .unwrap_or(false);
+                    let live_mic_healthy = st.mic_stream_open.load(Ordering::Relaxed);
+                    let live_bc_healthy = st.broadcast_stream_open.load(Ordering::Relaxed);
+
+                    // If DJ Input is being switched onto the currently open Booth Mic, retire the
+                    // mic handle FIRST so exclusive/non-shared devices don't fail with DeviceBusy!
+                    if (do_init || pending_dev.is_some()) && mic_same_as_dj && mic_open {
+                        current_mic = target_mic.clone();
+                        mic_open = false;
+                        let _ = swap_tx.send(DeviceSwap {
+                            new_capture: None,
+                            new_mic_capture: Some(None),
+                            new_playback: None,
+                            new_broadcast: None,
+                            guard_gen: latest_gen,
+                            final_mon_conflict: mon_conflict,
+                            final_bc_conflict: bc_conflict,
+                        });
+                        thread::sleep(Duration::from_millis(30));
+                    }
 
                     if do_init || pending_dev.is_some() {
                         if do_init
                             || target_in != current_in
                             || target_in.eq_ignore_ascii_case("default")
                             || !cap_open
+                            || live_cap_errored
                         {
                             current_in = target_in.clone();
                             let cap =
@@ -897,13 +1064,36 @@ impl DesktopEngineState {
                         }
                     }
 
+                    if do_init || pending_mic.is_some() || pending_dev.is_some() {
+                        let wants_mic = !mic_same_as_dj
+                            && !target_mic.trim().is_empty()
+                            && !target_mic.eq_ignore_ascii_case("none");
+                        if !wants_mic {
+                            if mic_open || pending_mic.is_some() || do_init {
+                                current_mic = target_mic.clone();
+                                mic_open = false;
+                                new_mic_capture = Some(None);
+                            }
+                        } else if do_init
+                            || target_mic != current_mic
+                            || target_mic.eq_ignore_ascii_case("default")
+                            || !mic_open
+                            || !live_mic_healthy
+                        {
+                            current_mic = target_mic.clone();
+                            let mc = open_live_mic_capture(&current_mic, &st.log);
+                            mic_open = mc.is_some();
+                            new_mic_capture = Some(mc);
+                        }
+                    }
+
                     if do_init || pending_bc.is_some() {
                         let wants_bc = !target_bc.trim().is_empty()
                             && !target_bc.eq_ignore_ascii_case("none");
                         if do_init
                             || target_bc != current_bc
                             || target_bc.eq_ignore_ascii_case("default")
-                            || (wants_bc && !bc_open)
+                            || (wants_bc && (!bc_open || !live_bc_healthy))
                         {
                             current_bc = target_bc.clone();
                             let bc = open_live_broadcast(
@@ -918,6 +1108,7 @@ impl DesktopEngineState {
 
                     let _ = swap_tx.send(DeviceSwap {
                         new_capture,
+                        new_mic_capture,
                         new_playback,
                         new_broadcast,
                         guard_gen: latest_gen,
@@ -1096,12 +1287,19 @@ impl DesktopEngineState {
             .name("b2b-desktop-engine-loop".into())
             .spawn(move || {
                 let mut capture: Option<LiveCapture> = None;
+                let mut mic_capture: Option<LiveCapture> = None;
                 let mut playback: Option<LivePlayback> = None;
                 let mut broadcast: Option<LiveBroadcast> = None;
 
                 let mut local_buf = vec![0.0f32; 960 * 2];
+                let mut mic_buf = vec![0.0f32; 960 * 2];
                 let idle_silence = vec![0.0f32; 960 * 2];
                 let mut idle_master = vec![0.0f32; 960 * 2];
+                let mut idle_master_booth = vec![0.0f32; 960 * 2];
+                let mut idle_mic_mono = vec![0.0f32; 960];
+                let mut idle_voice_cond = VoiceConditioner::new();
+                let mut idle_ducker = MusicAutoDucker::new();
+                let mut idle_local_air_gain = 0.0f32;
                 let mut test_tone_buf = vec![0.0f32; 960 * 2];
                 let mut booth_frames = vec![BoothFrame::default(); 960];
                 let mut tick = 0u64;
@@ -1111,9 +1309,15 @@ impl DesktopEngineState {
                     remote: &[f32],
                     local: &[f32],
                     master: &[f32],
+                    partner_voice: &[f32],
                     out: &mut Vec<BoothFrame>,
                 ) -> usize {
-                    let frames = (remote.len().min(local.len()).min(master.len())) / 2;
+                    let frames = (remote
+                        .len()
+                        .min(local.len())
+                        .min(master.len())
+                        .min(partner_voice.len()))
+                        / 2;
                     if out.len() < frames {
                         out.resize(frames, BoothFrame::default());
                     }
@@ -1126,6 +1330,8 @@ impl DesktopEngineState {
                             local_r: local[i + 1],
                             master_l: master[i],
                             master_r: master[i + 1],
+                            voice_l: partner_voice[i],
+                            voice_r: partner_voice[i + 1],
                         };
                     }
                     frames
@@ -1142,9 +1348,14 @@ impl DesktopEngineState {
                     // O(1) non-blocking pointer swap of pre-opened handles from `b2b-device-manager`;
                     // displaced handles are joined off-audio on `b2b-device-reaper` before any guard disarm!
                     while let Ok(swap) = swap_rx.try_recv() {
-                        let mut retired = Vec::with_capacity(3);
+                        let mut retired = Vec::with_capacity(4);
                         if let Some(next_cap) = swap.new_capture {
                             if let Some(old) = std::mem::replace(&mut capture, next_cap) {
+                                retired.push(RetiredAudioHandle::Capture(old));
+                            }
+                        }
+                        if let Some(next_mic) = swap.new_mic_capture {
+                            if let Some(old) = std::mem::replace(&mut mic_capture, next_mic) {
                                 retired.push(RetiredAudioHandle::Capture(old));
                             }
                         }
@@ -1174,6 +1385,19 @@ impl DesktopEngineState {
                     st.broadcast_stream_open
                         .store(bc_healthy, Ordering::Relaxed);
 
+                    // Mirror Booth Mic health; if a USB mic unplugs at runtime, immediately disarm hot mic!
+                    let mic_healthy = if let Some(ref mc) = mic_capture {
+                        if mc.handle.last_error().is_some() {
+                            st.talkback_ctrl.reset_live_safety();
+                            false
+                        } else {
+                            !st.talkback_ctrl.is_same_device_blocked()
+                        }
+                    } else {
+                        false
+                    };
+                    st.mic_stream_open.store(mic_healthy, Ordering::Relaxed);
+
                     // Surface live runtime capture errors (e.g. USB hot-unplug) into diagnostics
                     if let Some(ref cap) = capture {
                         if let Ok(mut g) = st.last_capture_error.try_lock() {
@@ -1192,6 +1416,9 @@ impl DesktopEngineState {
                             if local_buf.len() != expected_len {
                                 local_buf.resize(expected_len, 0.0);
                             }
+                            if mic_buf.len() != expected_len {
+                                mic_buf.resize(expected_len, 0.0);
+                            }
                             if let Some(ref mut cap) = capture {
                                 let got = cap.rx.pop_slice(&mut local_buf);
                                 if got < local_buf.len() {
@@ -1200,19 +1427,33 @@ impl DesktopEngineState {
                             } else {
                                 local_buf.fill(0.0);
                             }
+                            let mic_slice: Option<&[f32]> = if mic_healthy {
+                                if let Some(ref mut mc) = mic_capture {
+                                    let got = mc.rx.pop_slice(&mut mic_buf);
+                                    if got < mic_buf.len() {
+                                        mic_buf[got..].fill(0.0);
+                                    }
+                                    Some(&mic_buf[..expected_len])
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
 
-                            if let Ok((remote_pcm, master_pcm)) = rt.process_tick(&local_buf) {
+                            if let Ok(out) = rt.process_tick_with_mic(&local_buf, mic_slice) {
                                 if let Some(ref mut pb) = playback {
                                     let n = pack_booth_frames(
-                                        remote_pcm,
+                                        out.remote_music,
                                         &local_buf,
-                                        master_pcm,
+                                        out.master_booth,
+                                        out.partner_voice,
                                         &mut booth_frames,
                                     );
                                     let _ = pb.frame_tx.push_slice(&booth_frames[..n]);
                                 }
                                 if let Some(ref mut bc) = broadcast {
-                                    let _ = bc.master_tx.push_slice(master_pcm);
+                                    let _ = bc.master_tx.push_slice(out.master_broadcast);
                                 }
                             }
                             if tick % 25 == 0 {
@@ -1228,10 +1469,17 @@ impl DesktopEngineState {
                         true
                     };
 
-                    if !handled_active {
-                        let idle_len = 960 * 2;
+                    if handled_active {
+                        idle_voice_cond.reset();
+                        idle_local_air_gain = 0.0;
+                    } else {
+                        let idle_spc = 960usize;
+                        let idle_len = idle_spc * 2;
                         if local_buf.len() != idle_len {
                             local_buf.resize(idle_len, 0.0);
+                        }
+                        if mic_buf.len() != idle_len {
+                            mic_buf.resize(idle_len, 0.0);
                         }
                         if let Some(ref mut cap) = capture {
                             let got = cap.rx.pop_slice(&mut local_buf);
@@ -1242,8 +1490,35 @@ impl DesktopEngineState {
                             local_buf.fill(0.0);
                         }
 
+                        // Solo Booth Mic soundcheck: shows silent input meter when Muted and
+                        // allows testing ON AIR + -6 dB auto-ducking into OBS before a partner joins!
+                        let (local_speaking, local_mic_db) = if mic_healthy {
+                            if let Some(ref mut mc) = mic_capture {
+                                let got = mc.rx.pop_slice(&mut mic_buf);
+                                if got < mic_buf.len() {
+                                    mic_buf[got..].fill(0.0);
+                                }
+                                idle_voice_cond.process_stereo_to_mono(
+                                    &mic_buf[..idle_len],
+                                    &mut idle_mic_mono[..idle_spc],
+                                    &st.talkback_ctrl,
+                                )
+                            } else {
+                                idle_voice_cond.reset();
+                                idle_mic_mono.fill(0.0);
+                                (false, METER_FLOOR_DBFS)
+                            }
+                        } else {
+                            idle_voice_cond.reset();
+                            idle_mic_mono.fill(0.0);
+                            (false, METER_FLOOR_DBFS)
+                        };
+                        st.talkback_ctrl
+                            .set_local_telemetry(local_speaking, local_mic_db);
+                        st.talkback_ctrl
+                            .set_partner_telemetry(false, false, METER_FLOOR_DBFS);
+
                         // Generate optional studio-safe -12 dBFS L -> R OBS check pulse BEFORE mixing
-                        // so `MasterMixer::process_block_with_overlay` meters master strictly ONCE per tick!
                         let tone_total = st.test_tone_total.load(Ordering::Acquire);
                         let tone_cur = st.test_tone_cursor.load(Ordering::Acquire);
                         let tone_overlay: Option<&[f32]> = if tone_total > 0 && tone_cur < tone_total
@@ -1262,12 +1537,40 @@ impl DesktopEngineState {
                         };
 
                         if let Ok(mut im) = st.idle_mixer.lock() {
-                            im.process_block_with_overlay(
+                            im.process_block_pre_broadcast(
                                 &[&local_buf, &idle_silence],
                                 tone_overlay,
                                 &mut idle_master,
                             );
+
+                            let local_to_broadcast = local_speaking && st.talkback_ctrl.is_on_air();
+                            let duck_active =
+                                local_to_broadcast && st.talkback_ctrl.is_ducking_enabled();
+                            let gr_db =
+                                idle_ducker.process_stereo_in_place(&mut idle_master, duck_active);
+                            st.talkback_ctrl.set_ducking_gain_reduction_db(gr_db);
+
+                            // Booth monitor excludes own local mic (zero self-echo!)
+                            idle_master_booth.copy_from_slice(&idle_master);
+
+                            let target_air = if local_to_broadcast { 1.0f32 } else { 0.0f32 };
+                            if target_air > 0.0 || idle_local_air_gain > 1e-5 {
+                                let smooth =
+                                    1.0 - (-1.0 / (0.005 * INTERNAL_SAMPLE_RATE as f32)).exp();
+                                for f in 0..idle_spc {
+                                    idle_local_air_gain +=
+                                        smooth * (target_air - idle_local_air_gain);
+                                    let v = idle_mic_mono[f] * idle_local_air_gain;
+                                    let i = f * 2;
+                                    idle_master[i] =
+                                        soft_limit_broadcast_sample(idle_master[i] + v);
+                                    idle_master[i + 1] =
+                                        soft_limit_broadcast_sample(idle_master[i + 1] + v);
+                                }
+                            }
+                            im.finalize_master_meter(&idle_master);
                         }
+
                         if let Ok(mut ivm) = st.idle_virtual_master.lock() {
                             if let Some(ref mut vdev) = *ivm {
                                 let _ = vdev.write_frames(&idle_master);
@@ -1280,7 +1583,8 @@ impl DesktopEngineState {
                             let n = pack_booth_frames(
                                 &idle_silence,
                                 &local_buf,
-                                &idle_master,
+                                &idle_master_booth,
+                                &idle_silence,
                                 &mut booth_frames,
                             );
                             let _ = pb.frame_tx.push_slice(&booth_frames[..n]);
@@ -1319,6 +1623,9 @@ impl DesktopEngineState {
         sync_tempo_following: bool,
         link_enabled: bool,
         monitor_ctrl: &MonitorControls,
+        talkback_ctrl: &TalkbackControls,
+        mic_id: &str,
+        mic_name: &str,
         bc_meta: &BroadcastRoutingMeta,
         bc_feedback_blocked: bool,
         bc_same_as_monitor: bool,
@@ -1362,6 +1669,25 @@ impl DesktopEngineState {
             monitor_muted: monitor_ctrl.is_muted(),
             monitor_feedback_blocked: monitor_ctrl.is_feedback_currently_blocked(),
             monitor_loopback_conflict: monitor_ctrl.is_feedback_guard_active(),
+            mic_device_id: mic_id.to_string(),
+            mic_device_name: mic_name.to_string(),
+            mic_stream_open: false,
+            mic_same_as_dj_input: talkback_ctrl.is_same_device_blocked(),
+            talkback_mode: talkback_ctrl.mode().as_str().to_string(),
+            talkback_ptt_active: talkback_ctrl.is_ptt_active(),
+            talkback_on_air: talkback_ctrl.is_on_air(),
+            talkback_allow_partner_on_air: talkback_ctrl.is_allow_partner_on_air(),
+            talkback_ducking_enabled: talkback_ctrl.is_ducking_enabled(),
+            talkback_gate_preset: talkback_ctrl.gate_preset().as_str().to_string(),
+            talkback_mic_gain_db: talkback_ctrl.mic_gain_db(),
+            talkback_partner_gain_db: talkback_ctrl.partner_voice_gain_db(),
+            talkback_partner_muted: talkback_ctrl.is_partner_voice_muted(),
+            talkback_local_speaking: false,
+            talkback_local_level_db: METER_FLOOR_DBFS,
+            talkback_partner_speaking: false,
+            talkback_partner_on_air: false,
+            talkback_partner_level_db: METER_FLOOR_DBFS,
+            talkback_ducking_gr_db: 0.0,
             recording_active: false,
             recording_format: rec_fmt.as_str().to_string(),
             recording_frames: 0,
@@ -1378,11 +1704,7 @@ impl DesktopEngineState {
             livestream_device_ready: false,
             livestream_audio_active: false,
             obs_detected: false,
-            livestream_label: if cfg!(target_os = "windows") {
-                "Broadcast Output: Off (App Capture / 3-Track Rec Ready)".into()
-            } else {
-                "Device Unavailable".into()
-            },
+            livestream_label: "Broadcast Output: Off (OBS App Capture / 3-Track Rec Ready)".into(),
             sync_role: sync_role.as_str().to_string(),
             sync_mode: sync_mode.as_str().to_string(),
             sync_tempo_following,
@@ -1400,14 +1722,15 @@ impl DesktopEngineState {
         }
     }
 
-    /// Recompute broadcast labels, same-device notice, and eagerly arm (`true`) any newly
-    /// detected feedback-loop guard from cached OS device inventories (zero syscalls).
+    /// Recompute broadcast labels, same-device notice, mic collision guard, and eagerly arm (`true`)
+    /// any newly detected feedback-loop guard from cached OS device inventories (zero syscalls).
     /// Disarming (`false`) is strictly deferred to `b2b-device-reaper` AFTER displaced audio
     /// streams have been joined so there is zero feedback window during device swaps.
     pub fn recompute_routing_guards_eager_arm(&self) {
         let in_id = self.selected_input_id.lock().unwrap().clone();
         let out_id = self.selected_output_id.lock().unwrap().clone();
         let bc_id = self.selected_broadcast_output_id.lock().unwrap().clone();
+        let mic_id = self.selected_mic_id.lock().unwrap().clone();
         let inputs = self.cached_inputs.lock().unwrap().clone();
         let outputs = self.cached_outputs.lock().unwrap().clone();
 
@@ -1416,7 +1739,16 @@ impl DesktopEngineState {
         let bc_conflict = is_audio_feedback_conflict(in_ref, &in_id, &bc_id, &outputs);
         let same_out = is_same_playback_device(&bc_id, &out_id, &outputs);
         let meta = compute_broadcast_meta(&bc_id, &in_id, &inputs, &outputs);
+        let mic_same = is_same_input_device(&mic_id, &in_id, &inputs);
+        let mic_name = resolve_mic_display_name(&mic_id, &inputs);
 
+        self.talkback_ctrl.set_same_device_blocked(mic_same);
+        if mic_same {
+            self.talkback_ctrl.reset_live_safety();
+        }
+        if let Ok(mut mn) = self.mic_device_name.lock() {
+            *mn = mic_name;
+        }
         if mon_conflict {
             self.monitor_ctrl.set_feedback_guard_active(true);
         }
@@ -1458,6 +1790,36 @@ impl DesktopEngineState {
         self.refresh_snapshot_now()
     }
 
+    /// Hot-swap the optional DJ Booth Talkback microphone input (`"none"` disables mic capture).
+    /// Always resets live mic mode to Muted & Booth Intercom for broadcast safety on device switch!
+    pub fn set_mic_device(&self, mic_id: String) -> EngineSnapshotDto {
+        let normalized = {
+            let t = mic_id.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("none") {
+                "none".to_string()
+            } else {
+                t.to_string()
+            }
+        };
+        *self.selected_mic_id.lock().unwrap() = normalized.clone();
+        self.talkback_ctrl.reset_live_safety();
+        let guard_gen = self.routing_guard_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.recompute_routing_guards_eager_arm();
+        if let Ok(tx) = self.audio_cmd_tx.lock() {
+            let _ = tx.send(AudioDeviceCmd::SetMicDevice {
+                mic_id: normalized.clone(),
+                guard_gen,
+            });
+        }
+        let saved = normalized.clone();
+        self.update_preferences_debounced(|p| p.selected_mic_id = saved);
+        self.log.info(
+            "audio",
+            format!("Selected Booth Talkback Mic='{}'", normalized),
+        );
+        self.refresh_snapshot_now()
+    }
+
     /// Hot-swap the dedicated Master Broadcast Output playback device (`"none"` disables it).
     pub fn set_broadcast_output(&self, output_id: String) -> EngineSnapshotDto {
         let normalized = {
@@ -1486,8 +1848,8 @@ impl DesktopEngineState {
         self.refresh_snapshot_now()
     }
 
-    /// Re-scan OS inputs & playback outputs, find a safe signed virtual cable (VB-Cable /
-    /// VoiceMeeter / BlackHole) that does not loop back into the active capture input, and
+    /// Re-scan OS inputs & playback outputs, find a safe virtual cable (VB-Cable on Windows,
+    /// BlackHole 2ch on macOS) that does not loop back into the active capture input, and
     /// automatically select it as the Master Broadcast Output if found.
     pub fn auto_detect_and_select_virtual_cable(&self) -> Option<DeviceDto> {
         let ins = enumerate_input_devices();
@@ -1531,13 +1893,18 @@ impl DesktopEngineState {
                     .into(),
             );
         }
+        let cable_hint = if cfg!(target_os = "macos") {
+            "BlackHole 2ch"
+        } else {
+            "VB-Cable ('CABLE Input')"
+        };
         let bc_meta = self.broadcast_meta.lock().unwrap().clone();
         if bc_meta.kind != BroadcastDeviceKind::None {
             if self.broadcast_feedback_blocked.load(Ordering::Relaxed) {
-                return Err(
-                    "Master Broadcast Output is currently muted by the Feedback-Loop Guard. Pick VB-Cable ('CABLE Input') or a separate output in Step 5 first."
-                        .into(),
-                );
+                return Err(format!(
+                    "Master Broadcast Output is currently muted by the Feedback-Loop Guard. Pick {} or a separate output in Step 5 first.",
+                    cable_hint
+                ));
             }
             if !self.broadcast_stream_open.load(Ordering::Relaxed) {
                 return Err(format!(
@@ -1545,14 +1912,13 @@ impl DesktopEngineState {
                     bc_meta.output_name
                 ));
             }
-        } else {
-            #[cfg(target_os = "windows")]
-            if self.monitor_ctrl.mode() != MonitorSourceMode::MasterMix {
-                return Err(
-                    "Master Broadcast Output is Off. Pick VB-Cable ('CABLE Input') or a spare output in Step 5 — OR switch Booth Monitor (Step 2) to 'Master Mix' for OBS Application Audio Capture — before running Test OBS Feed."
-                        .into(),
-                );
-            }
+        } else if !self.b2b_master_installed.load(Ordering::Relaxed)
+            && self.monitor_ctrl.mode() != MonitorSourceMode::MasterMix
+        {
+            return Err(format!(
+                "Master Broadcast Output is Off. Pick {} or a spare output in Step 5 — OR switch Booth Monitor (Step 2) to 'Master Mix' for OBS Application Audio Capture — before running Test OBS Feed.",
+                cable_hint
+            ));
         }
         let total = INTERNAL_SAMPLE_RATE * 2; // 2.0 seconds (1s Left, 1s Right)
         self.test_tone_cursor.store(0, Ordering::Release);
@@ -1573,7 +1939,7 @@ impl DesktopEngineState {
         total > 0 && cur < total
     }
 
-    /// Compute honest, platform-aware livestream readiness & status label without syscalls.
+    /// Compute honest, platform-aware, jargon-free livestream readiness & status label without syscalls.
     fn resolve_livestream_view(
         &self,
         master_meter: &StereoMeterSnapshot,
@@ -1616,37 +1982,43 @@ impl DesktopEngineState {
             return (true, has_signal, label);
         }
 
-        // On Windows with Broadcast Output = None: stay calm & honest (never demand unsigned B2BMaster.sys!)
-        #[cfg(target_os = "windows")]
-        {
-            let _ = (shm_stats, b2b_master_installed);
-            if recording_active && has_signal {
-                return (true, true, "Recording Active (3-Track WAV/FLAC)".into());
-            }
-            let label = if obs_detected {
-                "Broadcast Output: Off (Use OBS App Capture or Pick VB-Cable in Step 5)".into()
-            } else {
-                "Broadcast Output: Off (OBS App Capture / 3-Track Rec Ready)".into()
-            };
-            return (false, false, label);
-        }
-
-        // On macOS & Linux: evaluate native user-space B2B Master HAL / PipeWire shared-memory ring
+        // If a power user on macOS/Linux previously installed the optional B2B Master device, honor it cleanly
         #[cfg(not(target_os = "windows"))]
-        {
+        if b2b_master_installed {
             let ls = evaluate_livestream_status_with_probes(
                 master_meter,
                 shm_stats,
                 recording_active,
-                b2b_master_installed,
+                true,
                 obs_detected,
             );
-            (
+            return (
                 ls.device_ready,
                 ls.audio_active || (ls.device_ready && tone_active),
                 ls.state_label,
-            )
+            );
         }
+        #[cfg(target_os = "windows")]
+        let _ = (shm_stats, b2b_master_installed);
+
+        // Unified calm, jargon-free default when Broadcast Output is Off on Windows, macOS, and Linux
+        if recording_active && has_signal {
+            return (true, true, "Recording Active (3-Track WAV/FLAC)".into());
+        }
+        let cable_name = if cfg!(target_os = "macos") {
+            "BlackHole 2ch"
+        } else {
+            "VB-Cable"
+        };
+        let label = if obs_detected {
+            format!(
+                "Broadcast Output: Off (Use OBS App Capture or Pick {} in Step 5)",
+                cable_name
+            )
+        } else {
+            "Broadcast Output: Off (OBS App Capture / 3-Track Rec Ready)".into()
+        };
+        (false, false, label)
     }
 
     /// Update local preferences in memory and queue a debounced background disk write
@@ -1690,6 +2062,29 @@ impl DesktopEngineState {
         snap.monitor_muted = self.monitor_ctrl.is_muted();
         snap.monitor_feedback_blocked = self.monitor_ctrl.is_feedback_currently_blocked();
         snap.monitor_loopback_conflict = self.monitor_ctrl.is_feedback_guard_active();
+        snap.clone()
+    }
+
+    /// Lock-free (with respect to `active_runtime`) leaf patch of Booth Talkback fields inside
+    /// `cached_snapshot` so Push-to-Talk presses and mic sliders respond instantaneously!
+    pub fn patch_cached_talkback_snapshot(&self) -> EngineSnapshotDto {
+        let mut snap = self.cached_snapshot.lock().unwrap();
+        snap.mic_same_as_dj_input = self.talkback_ctrl.is_same_device_blocked();
+        snap.talkback_mode = self.talkback_ctrl.mode().as_str().to_string();
+        snap.talkback_ptt_active = self.talkback_ctrl.is_ptt_active();
+        snap.talkback_on_air = self.talkback_ctrl.is_on_air();
+        snap.talkback_allow_partner_on_air = self.talkback_ctrl.is_allow_partner_on_air();
+        snap.talkback_ducking_enabled = self.talkback_ctrl.is_ducking_enabled();
+        snap.talkback_gate_preset = self.talkback_ctrl.gate_preset().as_str().to_string();
+        snap.talkback_mic_gain_db = self.talkback_ctrl.mic_gain_db();
+        snap.talkback_partner_gain_db = self.talkback_ctrl.partner_voice_gain_db();
+        snap.talkback_partner_muted = self.talkback_ctrl.is_partner_voice_muted();
+        snap.talkback_local_speaking = self.talkback_ctrl.is_local_speaking();
+        snap.talkback_local_level_db = self.talkback_ctrl.local_level_db();
+        snap.talkback_partner_speaking = self.talkback_ctrl.is_partner_speaking();
+        snap.talkback_partner_on_air = self.talkback_ctrl.is_partner_on_air_active();
+        snap.talkback_partner_level_db = self.talkback_ctrl.partner_level_db();
+        snap.talkback_ducking_gr_db = self.talkback_ctrl.ducking_gain_reduction_db();
         snap.clone()
     }
 
@@ -1824,6 +2219,9 @@ impl DesktopEngineState {
         let bc_open = self.broadcast_stream_open.load(Ordering::Relaxed);
         let bc_blocked = self.broadcast_feedback_blocked.load(Ordering::Relaxed);
         let bc_same = self.broadcast_same_as_monitor.load(Ordering::Relaxed);
+        let mic_id = self.selected_mic_id.lock().unwrap().clone();
+        let mic_name = self.mic_device_name.lock().unwrap().clone();
+        let mic_open = self.mic_stream_open.load(Ordering::Relaxed);
 
         EngineSnapshotDto {
             session_active: true,
@@ -1872,6 +2270,25 @@ impl DesktopEngineState {
             monitor_muted: rt.monitor_controls.is_muted(),
             monitor_feedback_blocked: rt.monitor_controls.is_feedback_currently_blocked(),
             monitor_loopback_conflict: rt.monitor_controls.is_feedback_guard_active(),
+            mic_device_id: mic_id,
+            mic_device_name: mic_name,
+            mic_stream_open: mic_open,
+            mic_same_as_dj_input: rt.talkback_controls.is_same_device_blocked(),
+            talkback_mode: rt.talkback_controls.mode().as_str().to_string(),
+            talkback_ptt_active: rt.talkback_controls.is_ptt_active(),
+            talkback_on_air: rt.talkback_controls.is_on_air(),
+            talkback_allow_partner_on_air: rt.talkback_controls.is_allow_partner_on_air(),
+            talkback_ducking_enabled: rt.talkback_controls.is_ducking_enabled(),
+            talkback_gate_preset: rt.talkback_controls.gate_preset().as_str().to_string(),
+            talkback_mic_gain_db: rt.talkback_controls.mic_gain_db(),
+            talkback_partner_gain_db: rt.talkback_controls.partner_voice_gain_db(),
+            talkback_partner_muted: rt.talkback_controls.is_partner_voice_muted(),
+            talkback_local_speaking: rt.talkback_controls.is_local_speaking(),
+            talkback_local_level_db: rt.talkback_controls.local_level_db(),
+            talkback_partner_speaking: rt.talkback_controls.is_partner_speaking(),
+            talkback_partner_on_air: rt.talkback_controls.is_partner_on_air_active(),
+            talkback_partner_level_db: rt.talkback_controls.partner_level_db(),
+            talkback_ducking_gr_db: rt.talkback_controls.ducking_gain_reduction_db(),
             recording_active: rec_active,
             recording_format: rec_fmt.as_str().to_string(),
             recording_frames: rt
@@ -1946,6 +2363,9 @@ impl DesktopEngineState {
         let bc_open = self.broadcast_stream_open.load(Ordering::Relaxed);
         let bc_blocked = self.broadcast_feedback_blocked.load(Ordering::Relaxed);
         let bc_same = self.broadcast_same_as_monitor.load(Ordering::Relaxed);
+        let mic_id = self.selected_mic_id.lock().unwrap().clone();
+        let mic_name = self.mic_device_name.lock().unwrap().clone();
+        let mic_open = self.mic_stream_open.load(Ordering::Relaxed);
 
         // Solo Local Link Soundcheck: expose live BPM & 4-beat bar phase even before a partner joins!
         let local_link_live = link_st.enabled && link_st.num_peers > 0 && link_st.bpm >= 40.0;
@@ -1993,6 +2413,25 @@ impl DesktopEngineState {
             monitor_muted: self.monitor_ctrl.is_muted(),
             monitor_feedback_blocked: self.monitor_ctrl.is_feedback_currently_blocked(),
             monitor_loopback_conflict: self.monitor_ctrl.is_feedback_guard_active(),
+            mic_device_id: mic_id,
+            mic_device_name: mic_name,
+            mic_stream_open: mic_open,
+            mic_same_as_dj_input: self.talkback_ctrl.is_same_device_blocked(),
+            talkback_mode: self.talkback_ctrl.mode().as_str().to_string(),
+            talkback_ptt_active: self.talkback_ctrl.is_ptt_active(),
+            talkback_on_air: self.talkback_ctrl.is_on_air(),
+            talkback_allow_partner_on_air: self.talkback_ctrl.is_allow_partner_on_air(),
+            talkback_ducking_enabled: self.talkback_ctrl.is_ducking_enabled(),
+            talkback_gate_preset: self.talkback_ctrl.gate_preset().as_str().to_string(),
+            talkback_mic_gain_db: self.talkback_ctrl.mic_gain_db(),
+            talkback_partner_gain_db: self.talkback_ctrl.partner_voice_gain_db(),
+            talkback_partner_muted: self.talkback_ctrl.is_partner_voice_muted(),
+            talkback_local_speaking: self.talkback_ctrl.is_local_speaking(),
+            talkback_local_level_db: self.talkback_ctrl.local_level_db(),
+            talkback_partner_speaking: false,
+            talkback_partner_on_air: false,
+            talkback_partner_level_db: METER_FLOOR_DBFS,
+            talkback_ducking_gr_db: self.talkback_ctrl.ducking_gain_reduction_db(),
             recording_active: false,
             recording_format: rec_fmt.as_str().to_string(),
             recording_frames: 0,
@@ -2059,8 +2498,10 @@ impl DesktopEngineState {
 
     /// Off-thread host session creation + non-locking background SDP negotiation (`C2`).
     pub fn create_session_blocking(self: &Arc<Self>, dj_name: String) -> Result<EngineSnapshotDto, String> {
-        // Cancel any idle OBS test pulse & tear down any previous session cleanly
+        // Cancel any idle OBS test pulse, disarm hot mic safely, & tear down previous session cleanly
         self.cancel_broadcast_test_tone();
+        self.talkback_ctrl.reset_live_safety();
+        self.talkback_ctrl.set_allow_partner_on_air(false);
         let _ = self.disconnect_blocking();
         if !dj_name.trim().is_empty() {
             let name_copy = dj_name.trim().to_string();
@@ -2080,6 +2521,7 @@ impl DesktopEngineState {
             dj2_ctrl: Arc::clone(&self.dj2_ctrl),
             master_ctrl: Arc::clone(&self.master_ctrl),
             monitor_ctrl: Arc::clone(&self.monitor_ctrl),
+            talkback_ctrl: Arc::clone(&self.talkback_ctrl),
             virtual_master,
             sync_role,
             sync_mode,
@@ -2162,6 +2604,7 @@ impl DesktopEngineState {
                         return Err("session superseded".into());
                     }
                     {
+                        st.talkback_ctrl.reset_live_safety();
                         let mut guard = st.active_runtime.lock().unwrap();
                         let Some(ref mut rt) = *guard else {
                             return Err("session disconnected".into());
@@ -2193,6 +2636,8 @@ impl DesktopEngineState {
         dj_name: String,
     ) -> Result<EngineSnapshotDto, String> {
         self.cancel_broadcast_test_tone();
+        self.talkback_ctrl.reset_live_safety();
+        self.talkback_ctrl.set_allow_partner_on_air(false);
         let _ = self.disconnect_blocking();
         if !dj_name.trim().is_empty() {
             let name_copy = dj_name.trim().to_string();
@@ -2209,13 +2654,14 @@ impl DesktopEngineState {
         let cancel = Arc::new(AtomicBool::new(false));
         *self.active_negotiation_cancel.lock().unwrap() = Some(Arc::clone(&cancel));
 
-        // Transfer single-owner VirtualMasterProducer so Guest can also feed local OBS `B2B Master`
+        // Transfer single-owner VirtualMasterProducer so Guest can also feed local OBS
         let virtual_master = self.idle_virtual_master.lock().unwrap().take();
         let shared = RuntimeSharedControls {
             dj1_ctrl: Arc::clone(&self.dj1_ctrl),
             dj2_ctrl: Arc::clone(&self.dj2_ctrl),
             master_ctrl: Arc::clone(&self.master_ctrl),
             monitor_ctrl: Arc::clone(&self.monitor_ctrl),
+            talkback_ctrl: Arc::clone(&self.talkback_ctrl),
             virtual_master,
             sync_role,
             sync_mode,
@@ -2251,6 +2697,7 @@ impl DesktopEngineState {
             return Err("session cancelled before join completed".into());
         }
         {
+            self.talkback_ctrl.reset_live_safety();
             let mut guard = self.active_runtime.lock().unwrap();
             self.cancel_broadcast_test_tone();
             *guard = Some(rt);
@@ -2258,10 +2705,12 @@ impl DesktopEngineState {
         Ok(self.refresh_snapshot_now())
     }
 
-    /// Cancel any in-flight negotiation, stop any active recorder off-lock, and restore
-    /// single-owner `VirtualMasterProducer` back to idle monitoring.
+    /// Cancel any in-flight negotiation, disarm live talkback mic safely, stop any active recorder
+    /// off-lock, and restore single-owner `VirtualMasterProducer` back to idle monitoring.
     pub fn disconnect_blocking(&self) -> EngineSnapshotDto {
         self.session_generation.fetch_add(1, Ordering::AcqRel);
+        self.talkback_ctrl.reset_live_safety();
+        self.talkback_ctrl.set_allow_partner_on_air(false);
         if let Some(cancel) = self.active_negotiation_cancel.lock().unwrap().take() {
             cancel.store(true, Ordering::Release);
         }
@@ -2419,18 +2868,11 @@ impl DesktopEngineState {
             ..StereoMeterSnapshot::default()
         };
 
-        // On Windows & Linux, custom kernel B2BMaster.sys is not required; only macOS expects B2B Master HAL.
-        let virtual_device_ok = if cfg!(target_os = "macos") {
-            snap.b2b_master_installed || snap.broadcast_output_active
-        } else {
-            true
-        };
-
         let mut results: Vec<DiagnosticDto> = diagnose_capture_setup(
             dev,
             &meter,
             capture_err.as_ref(),
-            virtual_device_ok,
+            true,
         )
         .into_iter()
         .map(|i| DiagnosticDto {
@@ -2440,10 +2882,24 @@ impl DesktopEngineState {
         })
         .collect();
 
+        let cable_hint = if cfg!(target_os = "macos") {
+            "BlackHole 2ch"
+        } else {
+            "VB-Cable ('CABLE Input')"
+        };
+
+        if snap.mic_same_as_dj_input {
+            results.push(DiagnosticDto {
+                kind: "MicSameAsDjInput".into(),
+                summary: "Booth Talkback Mic is paused because it matches your DJ Audio Input.".into(),
+                dj_remediation: "Pick a separate USB/headset/built-in microphone for Booth Talkback so your DJ decks stay completely clean and isolated.".into(),
+            });
+        }
+
         if snap.monitor_feedback_blocked {
             results.push(DiagnosticDto {
                 kind: "FeedbackLoopBlocked".into(),
-                summary: "Local Booth Monitoring was safely muted to block a WASAPI loopback feedback loop.".into(),
+                summary: "Local Booth Monitoring was safely muted to block an audio loopback feedback loop.".into(),
                 dj_remediation: "Your DJ Audio Input is capturing loopback from the same device selected as Local Monitoring Output. Pick a different headphone/speaker device in Step 2, or switch Booth Monitoring back to 'Partner Only'.".into(),
             });
         }
@@ -2452,7 +2908,10 @@ impl DesktopEngineState {
             results.push(DiagnosticDto {
                 kind: "BroadcastFeedbackBlocked".into(),
                 summary: "Master Broadcast Output was safely muted to block a loopback feedback loop.".into(),
-                dj_remediation: "Your DJ Audio Input is capturing loopback from the same device selected as Master Broadcast Output. Pick VB-Cable ('CABLE Input') or a separate unused output in Step 5.".into(),
+                dj_remediation: format!(
+                    "Your DJ Audio Input is capturing loopback from the same device selected as Master Broadcast Output. Pick {} or a separate unused output in Step 5.",
+                    cable_hint
+                ),
             });
         }
 
@@ -2460,16 +2919,21 @@ impl DesktopEngineState {
             results.push(DiagnosticDto {
                 kind: "SameBroadcastAndMonitor".into(),
                 summary: "Master Broadcast Output and Local Monitoring Output point to the same playback device.".into(),
-                dj_remediation: "To avoid double volume in your headphones and keep monitor adjustments separate from OBS Studio, select VB-Cable ('CABLE Input') or a separate output for Step 5.".into(),
+                dj_remediation: format!(
+                    "To avoid double volume in your headphones and keep monitor adjustments separate from OBS Studio, select {} or a separate output in Step 5.",
+                    cable_hint
+                ),
             });
         }
 
-        #[cfg(target_os = "windows")]
-        if snap.broadcast_output_kind == "none" {
+        if snap.broadcast_output_kind == "none" && !snap.b2b_master_installed {
             results.push(DiagnosticDto {
                 kind: "BroadcastOutputOff".into(),
-                summary: "Master Broadcast Output is currently set to Off (zero-install / 3-track recording mode).".into(),
-                dj_remediation: "For clean OBS Studio / Audacity capture with Secure Boot ON, install free signed VB-Cable in Step 5 and click 'Refresh & Auto-Detect', or use OBS 'Application Audio Capture' while monitoring Master Mix.".into(),
+                summary: "OBS & Stream Output is currently set to Off (OBS App Capture / 3-track recording mode).".into(),
+                dj_remediation: format!(
+                    "For a dedicated virtual cable into OBS Studio or Audacity, install free {} in Step 5 and click 'Refresh & Auto-Detect' — or use OBS 'Application Audio Capture' while monitoring Master Mix.",
+                    cable_hint
+                ),
             });
         }
 

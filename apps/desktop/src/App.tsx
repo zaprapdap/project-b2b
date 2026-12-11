@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   DesktopPreferencesDto,
@@ -12,6 +12,7 @@ import type {
   EngineSnapshotDto,
   MonitorConfigPatch,
   NavTab,
+  TalkbackConfigPatch,
 } from "./types/engine";
 import { AudioWizard } from "./components/AudioWizard";
 import { MasterMixerPanel } from "./components/MasterMixerPanel";
@@ -67,6 +68,25 @@ const INITIAL_SNAPSHOT: EngineSnapshotDto = {
   monitor_muted: false,
   monitor_feedback_blocked: false,
   monitor_loopback_conflict: false,
+  mic_device_id: "none",
+  mic_device_name: "Off (No Booth Mic)",
+  mic_stream_open: false,
+  mic_same_as_dj_input: false,
+  talkback_mode: "muted",
+  talkback_ptt_active: false,
+  talkback_on_air: false,
+  talkback_allow_partner_on_air: false,
+  talkback_ducking_enabled: true,
+  talkback_gate_preset: "booth",
+  talkback_mic_gain_db: 0,
+  talkback_partner_gain_db: 0,
+  talkback_partner_muted: false,
+  talkback_local_speaking: false,
+  talkback_local_level_db: -96,
+  talkback_partner_speaking: false,
+  talkback_partner_on_air: false,
+  talkback_partner_level_db: -96,
+  talkback_ducking_gr_db: 0,
   recording_active: false,
   recording_format: "wav_float32",
   recording_frames: 0,
@@ -116,6 +136,17 @@ function normalizeAppPreset(val: string): DjAppPresetId {
     : "djay_pro";
 }
 
+function isEditableElement(el: Element | null): boolean {
+  if (!el) return false;
+  const tag = el.tagName.toLowerCase();
+  return (
+    tag === "input" ||
+    tag === "textarea" ||
+    tag === "select" ||
+    (el as HTMLElement).isContentEditable
+  );
+}
+
 export const App: React.FC = () => {
   const [tab, setTab] = useState<NavTab>("session");
   const [wizardJumpStep, setWizardJumpStep] = useState<number>(0);
@@ -126,7 +157,6 @@ export const App: React.FC = () => {
   const [diagnostics, setDiagnostics] = useState<DiagnosticDto[]>([]);
   const [compatibility, setCompatibility] = useState<DjCompatDto[]>([]);
   const [driverStatus, setDriverStatus] = useState<DriverInstallerStatusDto | null>(null);
-  const [driverBusy, setDriverBusy] = useState(false);
   const [selectedInput, setSelectedInput] = useState("default");
   const [selectedOutput, setSelectedOutput] = useState("default");
   const [selectedBroadcastOutput, setSelectedBroadcastOutput] = useState("none");
@@ -138,6 +168,10 @@ export const App: React.FC = () => {
   const [recordingDir, setRecordingDir] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+
+  const snapshotRef = useRef<EngineSnapshotDto>(INITIAL_SNAPSHOT);
+  snapshotRef.current = snapshot;
+  const pttKeyHeldRef = useRef<boolean>(false);
 
   const runCmd = useCallback(async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T | null> => {
     try {
@@ -155,7 +189,7 @@ export const App: React.FC = () => {
     setTab("audio");
   }, []);
 
-  const refreshDriverStatus = useCallback(async () => {
+  const refreshDevicesAndPlatform = useCallback(async () => {
     const st = await runCmd<DriverInstallerStatusDto>("get_driver_installer_status");
     if (st) setDriverStatus(st);
     const inv = await runCmd<DeviceInventoryDto>("list_audio_devices");
@@ -179,7 +213,7 @@ export const App: React.FC = () => {
         setSnapshot(initialSnap);
         setSelectedBroadcastOutput(initialSnap.broadcast_output_id || "none");
       }
-      await refreshDriverStatus();
+      await refreshDevicesAndPlatform();
       const diag = await runCmd<DiagnosticDto[]>("run_audio_diagnostics");
       if (diag) setDiagnostics(diag);
       const compat = await runCmd<DjCompatDto[]>("get_dj_compatibility");
@@ -194,23 +228,60 @@ export const App: React.FC = () => {
         });
     }, 100);
     return () => window.clearInterval(timer);
-  }, [runCmd, refreshDriverStatus]);
+  }, [runCmd, refreshDevicesAndPlatform]);
 
+  // Focus-safe Push-to-Talk hotkey (`Backquote` / ` key): ignores text fields & modifiers,
+  // and ALWAYS releases on window blur / tab hide so a hot mic can never get stuck!
   useEffect(() => {
-    void refreshDriverStatus();
-  }, [snapshot.b2b_master_installed, refreshDriverStatus]);
+    const releasePtt = () => {
+      if (pttKeyHeldRef.current) {
+        pttKeyHeldRef.current = false;
+        invoke<EngineSnapshotDto>("set_talkback_config", { pttActive: false })
+          .then(setSnapshot)
+          .catch(() => {});
+      }
+    };
 
-  const handleDriverAction = async (action: "install" | "repair" | "uninstall") => {
-    if (driverBusy) return;
-    setDriverBusy(true);
-    try {
-      const msg = await runCmd<string>("launch_driver_installer", { action });
-      if (msg) setNoticeMsg(msg);
-    } finally {
-      await refreshDriverStatus();
-      setDriverBusy(false);
-    }
-  };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== "Backquote" || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (isEditableElement(document.activeElement)) return;
+      const cur = snapshotRef.current;
+      const hasMic = cur.mic_device_id !== "" && cur.mic_device_id.toLowerCase() !== "none";
+      if (!hasMic || cur.mic_same_as_dj_input || !cur.mic_stream_open || cur.talkback_mode !== "push_to_talk") return;
+      e.preventDefault();
+      if (!pttKeyHeldRef.current) {
+        pttKeyHeldRef.current = true;
+        invoke<EngineSnapshotDto>("set_talkback_config", { pttActive: true })
+          .then(setSnapshot)
+          .catch(() => {});
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Backquote") {
+        releasePtt();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) releasePtt();
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", releasePtt);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", releasePtt);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, []);
+
+  const platform = driverStatus?.platform ?? "";
+  const isMac = platform === "macos";
+  const cableBrand = isMac ? "BlackHole 2ch" : "VB-Cable";
 
   const handleSelectDjApp = (appId: DjAppPresetId) => {
     setPreferredDjApp(appId);
@@ -227,6 +298,25 @@ export const App: React.FC = () => {
     if (snap) setSnapshot(snap);
   };
 
+  const handleSelectMicDevice = async (micId: string) => {
+    const snap = await runCmd<EngineSnapshotDto>("set_mic_device", { micId });
+    if (snap) setSnapshot(snap);
+  };
+
+  const handleSetTalkbackConfig = async (patch: TalkbackConfigPatch) => {
+    const snap = await runCmd<EngineSnapshotDto>("set_talkback_config", { ...patch });
+    if (snap) setSnapshot(snap);
+  };
+
+  const handlePanicMuteTalkback = async () => {
+    pttKeyHeldRef.current = false;
+    const snap = await runCmd<EngineSnapshotDto>("panic_mute_talkback");
+    if (snap) {
+      setSnapshot(snap);
+      setNoticeMsg("Booth Mic muted and switched back to Private Booth Intercom.");
+    }
+  };
+
   const handleSelectBroadcastOutput = async (outputId: string) => {
     setSelectedBroadcastOutput(outputId);
     const snap = await runCmd<EngineSnapshotDto>("set_broadcast_output", { outputId });
@@ -237,22 +327,22 @@ export const App: React.FC = () => {
   };
 
   const handleAutoDetectVirtualCable = async () => {
-    await refreshDriverStatus();
+    await refreshDevicesAndPlatform();
     const detected = await runCmd<DeviceDto | null>("auto_detect_virtual_cable");
     if (detected) {
       setSelectedBroadcastOutput(detected.id);
       setNoticeMsg(
-        `Detected & selected ${detected.name} for Master Broadcast Output! Open Step 6 to confirm OBS.`
+        `Detected & selected ${detected.name} for OBS & Stream Output! Open Step 6 to confirm OBS.`
       );
     } else {
       setNoticeMsg(
-        "No virtual patch cable (VB-Cable / VoiceMeeter / BlackHole) detected yet. Install VB-Cable (or reboot if you just installed it) and click Refresh again."
+        `No virtual cable (${cableBrand}) detected yet. Install ${cableBrand} and click Refresh again.`
       );
     }
   };
 
-  const handleOpenVbCableWebsite = async () => {
-    const msg = await runCmd<string>("open_vb_cable_website");
+  const handleOpenVirtualCableWebsite = async () => {
+    const msg = await runCmd<string>("open_virtual_cable_website");
     if (msg) setNoticeMsg(msg);
   };
 
@@ -309,10 +399,6 @@ export const App: React.FC = () => {
     }
   };
 
-  const platform = driverStatus?.platform ?? "";
-  const isWin = platform === "windows";
-  const isMac = platform === "macos";
-
   const matchedMonitorDevice = devices.outputs.find(
     (d) => d.id === selectedOutput || (selectedOutput === "default" && d.is_default)
   );
@@ -343,16 +429,25 @@ export const App: React.FC = () => {
             ? "B2B Master"
             : snapshot.broadcast_output_kind === "standard_output"
               ? snapshot.broadcast_output_name.slice(0, 18)
-              : isMac
+              : snapshot.b2b_master_installed
                 ? "B2B Master"
                 : "Off";
 
   const topbarBroadcastLabel =
     snapshot.broadcast_output_kind !== "none"
       ? `OBS Feed: ${shortBroadcastName}${snapshot.livestream_audio_active ? " • LIVE" : ""}`
-      : isMac
+      : snapshot.b2b_master_installed
         ? `B2B Master: ${snapshot.livestream_audio_active ? "LIVE" : "IDLE"}`
         : "OBS Feed: Off";
+
+  const hasMicSelected =
+    snapshot.mic_device_id !== "" && snapshot.mic_device_id.toLowerCase() !== "none";
+  const micOffline =
+    hasMicSelected && !snapshot.mic_same_as_dj_input && !snapshot.mic_stream_open;
+  const micUsable = hasMicSelected && !snapshot.mic_same_as_dj_input && snapshot.mic_stream_open;
+  const micArmedOnAir = micUsable && snapshot.talkback_mode !== "muted" && snapshot.talkback_on_air;
+  const micArmedIntercom =
+    micUsable && snapshot.talkback_mode !== "muted" && !snapshot.talkback_on_air;
 
   const topbarBpm =
     snapshot.sync_bpm > 0
@@ -384,6 +479,54 @@ export const App: React.FC = () => {
           {snapshot.recording_active && (
             <span className="pill rec">● REC 3-TRACK</span>
           )}
+
+          {/* Persistent 1-Click Mic / ON AIR Panic-Mute Tally */}
+          {micArmedOnAir ? (
+            <button
+              type="button"
+              className={`pill pill-btn on-air ${snapshot.talkback_local_speaking ? "speaking" : ""}`}
+              onClick={() => void handlePanicMuteTalkback()}
+              title="Mic is ON AIR — Click to immediately mute and return to Private Booth Intercom"
+            >
+              ● ON AIR (Click to Mute)
+            </button>
+          ) : micArmedIntercom ? (
+            <button
+              type="button"
+              className="pill pill-btn intercom"
+              onClick={() => setTab("mixer")}
+              title="Booth Intercom active (Partner Only) — Click to open Talkback controls"
+            >
+              {snapshot.talkback_local_speaking ? "● INTERCOM LIVE" : "Mic: Intercom"}
+            </button>
+          ) : micOffline ? (
+            <button
+              type="button"
+              className="pill pill-btn rec"
+              onClick={() => setTab("mixer")}
+              title="Selected Booth Mic is unavailable — check cable or Microphone permission"
+            >
+              Mic: Offline
+            </button>
+          ) : hasMicSelected ? (
+            <button
+              type="button"
+              className="pill pill-btn"
+              onClick={() => setTab("mixer")}
+              title="Booth Mic is Muted — Click to open Talkback controls"
+            >
+              Mic: Muted
+            </button>
+          ) : null}
+
+          {snapshot.talkback_partner_speaking && (
+            <span
+              className={`pill ${snapshot.talkback_partner_on_air ? "on-air speaking" : "intercom"}`}
+            >
+              {snapshot.talkback_partner_on_air ? "Partner ON AIR" : "Partner Talking"}
+            </span>
+          )}
+
           <button
             type="button"
             className={`pill pill-btn ${
@@ -394,7 +537,7 @@ export const App: React.FC = () => {
                   : ""
             }`}
             onClick={() => jumpToWizardStep(4)}
-            title="Configure Master Broadcast Output for OBS Studio"
+            title="Configure OBS & Stream Output"
           >
             {topbarBroadcastLabel}
           </button>
@@ -578,10 +721,12 @@ export const App: React.FC = () => {
               </div>
             </div>
 
-            {/* Direct Master Mixer access on Main Screen (Section 12.3) */}
+            {/* Direct Master Mixer + Booth Talkback access on Main Screen (Section 12.3) */}
             <MasterMixerPanel
               snapshot={snapshot}
               platform={platform}
+              inputDevices={devices.inputs}
+              selectedDjInputId={selectedInput}
               monitorOutputLabel={monitorOutputLabel}
               onSetChannel={(idx, patch) => {
                 void runCmd("set_mixer_channel", { channelIndex: idx, ...patch });
@@ -591,6 +736,15 @@ export const App: React.FC = () => {
               }}
               onSetMonitorConfig={(patch) => {
                 void handleSetMonitorConfig(patch);
+              }}
+              onSelectMicDevice={(micId) => {
+                void handleSelectMicDevice(micId);
+              }}
+              onSetTalkbackConfig={(patch) => {
+                void handleSetTalkbackConfig(patch);
+              }}
+              onPanicMuteTalkback={() => {
+                void handlePanicMuteTalkback();
               }}
               onClearClips={() => {
                 void runCmd("clear_clip_indicators");
@@ -620,7 +774,6 @@ export const App: React.FC = () => {
             devices={devices}
             diagnostics={diagnostics}
             driverStatus={driverStatus}
-            driverBusy={driverBusy}
             selectedInput={selectedInput}
             selectedOutput={selectedOutput}
             selectedBroadcastOutput={selectedBroadcastOutput}
@@ -632,14 +785,17 @@ export const App: React.FC = () => {
             onSelectDevices={(inId, outId) => {
               void handleSelectDevices(inId, outId);
             }}
+            onSelectMicDevice={(micId) => {
+              void handleSelectMicDevice(micId);
+            }}
             onSelectBroadcastOutput={(outId) => {
               void handleSelectBroadcastOutput(outId);
             }}
             onAutoDetectVirtualCable={() => {
               void handleAutoDetectVirtualCable();
             }}
-            onOpenVbCableWebsite={() => {
-              void handleOpenVbCableWebsite();
+            onOpenVirtualCableWebsite={() => {
+              void handleOpenVirtualCableWebsite();
             }}
             onTriggerTestTone={() => {
               void handleTriggerTestTone();
@@ -654,12 +810,6 @@ export const App: React.FC = () => {
               const diag = await runCmd<DiagnosticDto[]>("run_audio_diagnostics");
               if (diag) setDiagnostics(diag);
             }}
-            onDriverAction={(action) => {
-              void handleDriverAction(action);
-            }}
-            onRefreshDriverStatus={() => {
-              void refreshDriverStatus();
-            }}
             onGoToSync={() => setTab("sync")}
           />
         )}
@@ -668,6 +818,8 @@ export const App: React.FC = () => {
           <MasterMixerPanel
             snapshot={snapshot}
             platform={platform}
+            inputDevices={devices.inputs}
+            selectedDjInputId={selectedInput}
             monitorOutputLabel={monitorOutputLabel}
             onSetChannel={(idx, patch) => {
               void runCmd("set_mixer_channel", { channelIndex: idx, ...patch });
@@ -677,6 +829,15 @@ export const App: React.FC = () => {
             }}
             onSetMonitorConfig={(patch) => {
               void handleSetMonitorConfig(patch);
+            }}
+            onSelectMicDevice={(micId) => {
+              void handleSelectMicDevice(micId);
+            }}
+            onSetTalkbackConfig={(patch) => {
+              void handleSetTalkbackConfig(patch);
+            }}
+            onPanicMuteTalkback={() => {
+              void handlePanicMuteTalkback();
             }}
             onClearClips={() => {
               void runCmd("clear_clip_indicators");
@@ -803,112 +964,53 @@ export const App: React.FC = () => {
             </div>
 
             <div className="card">
-              <h2>Broadcast Output &amp; Privacy</h2>
+              <h2>OBS &amp; Stream Output + Privacy</h2>
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                {platform === "" ? (
-                  <div className="pill">Detecting operating system audio backend...</div>
-                ) : isWin ? (
-                  <>
-                    <div
-                      className={
-                        snapshot.broadcast_output_active
-                          ? "pill ok"
-                          : snapshot.broadcast_feedback_blocked
-                            ? "pill rec"
-                            : "pill"
-                      }
-                    >
-                      Windows Master Broadcast: {snapshot.broadcast_output_name}
-                    </div>
-                    <p style={{ fontSize: 12.5, color: "var(--text-secondary)", margin: 0 }}>
-                      Windows uses B2B Connect&apos;s zero-driver{" "}
-                      <strong>Master Broadcast Output</strong> (Secure Boot stays ON — no unsigned{" "}
-                      <code>.sys</code> kernel driver needed). Pair with free signed{" "}
-                      <strong>VB-Cable</strong> or OBS&apos;s built-in{" "}
-                      <strong>Application Audio Capture</strong>.
-                    </p>
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
-                      <button
-                        type="button"
-                        className="btn primary"
-                        onClick={() => jumpToWizardStep(4)}
-                      >
-                        Configure Broadcast Output -&gt;
-                      </button>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => void handleOpenVbCableWebsite()}
-                      >
-                        Get Free VB-Cable -&gt;
-                      </button>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => void handleAutoDetectVirtualCable()}
-                      >
-                        Refresh &amp; Auto-Detect
-                      </button>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div
-                      className={
-                        snapshot.b2b_master_installed
-                          ? "pill ok"
-                          : !isMac
-                            ? "pill"
-                            : "warn-banner"
-                      }
-                    >
-                      B2B Master Virtual Device:{" "}
-                      {snapshot.b2b_master_installed
-                        ? "Installed & Ready"
-                        : !isMac
-                          ? "Linux Shared-Memory / PipeWire Mode"
-                          : "Not Installed"}
-                    </div>
-                    {driverStatus && (
-                      <p style={{ fontSize: 12.5, color: "var(--text-secondary)", margin: 0 }}>
-                        {driverStatus.message}
-                      </p>
-                    )}
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
-                      {isMac && (
-                        <button
-                          type="button"
-                          className="btn primary"
-                          disabled={driverBusy || !driverStatus?.can_install}
-                          onClick={() =>
-                            void handleDriverAction(
-                              snapshot.b2b_master_installed ? "repair" : "install"
-                            )
-                          }
-                        >
-                          {driverBusy
-                            ? "Running Driver Setup..."
-                            : snapshot.b2b_master_installed
-                              ? "Repair B2B Master Driver"
-                              : "Install B2B Master Driver"}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={driverBusy}
-                        onClick={() => void refreshDriverStatus()}
-                      >
-                        Refresh Status
-                      </button>
-                    </div>
-                  </>
-                )}
+                <div
+                  className={
+                    snapshot.broadcast_output_active
+                      ? "pill ok"
+                      : snapshot.broadcast_feedback_blocked
+                        ? "pill rec"
+                        : "pill"
+                  }
+                >
+                  OBS Output: {snapshot.broadcast_output_name}
+                </div>
+                <p style={{ fontSize: 12.5, color: "var(--text-secondary)", margin: 0 }}>
+                  For OBS Studio, Streamlabs, or Audacity, install free{" "}
+                  <strong>{cableBrand}</strong> and select it in Audio Setup Step 5 — or use
+                  OBS&apos;s built-in <strong>Application Audio Capture</strong>.
+                </p>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => jumpToWizardStep(4)}
+                  >
+                    Configure OBS Output -&gt;
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleOpenVirtualCableWebsite()}
+                  >
+                    Get Free {cableBrand} -&gt;
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleAutoDetectVirtualCable()}
+                  >
+                    Refresh &amp; Auto-Detect
+                  </button>
+                </div>
 
                 <p style={{ fontSize: 12, color: "var(--text-muted)", margin: 0 }}>
-                  Privacy Guarantee: All media is DTLS-SRTP encrypted. Local preferences stay strictly
-                  on your machine. B2B Connect never scans your music library, never uploads local
-                  tracks, and never records without explicit manual activation.
+                  Privacy Guarantee: All media and talkback voice are DTLS-SRTP encrypted. Local
+                  preferences stay strictly on your machine. B2B Connect never scans your music
+                  library, never uploads local tracks, and never records without explicit manual
+                  activation.
                 </p>
                 <button type="button" className="btn" onClick={handleExportDiagnostics}>
                   Copy Local Diagnostics JSON

@@ -60,8 +60,21 @@ static FLAC_LIB: OnceLock<Result<FlacLib, String>> = OnceLock::new();
 
 fn load_flac_lib() -> io::Result<&'static FlacLib> {
     let res = FLAC_LIB.get_or_init(|| unsafe {
-        let candidates: &[&str] = if cfg!(target_os = "macos") {
-            &[
+        let mut candidates: Vec<String> = Vec::new();
+        if cfg!(target_os = "macos") {
+            // Prefer self-contained app-bundle dylibs (`B2B Connect.app/Contents/Frameworks/`)
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let fw = dir.join("..").join("Frameworks");
+                    for lib in ["libFLAC.14.dylib", "libFLAC.12.dylib", "libFLAC.dylib"] {
+                        candidates.push(fw.join(lib).to_string_lossy().into_owned());
+                    }
+                }
+            }
+            for c in [
+                "@executable_path/../Frameworks/libFLAC.14.dylib",
+                "@executable_path/../Frameworks/libFLAC.12.dylib",
+                "@executable_path/../Frameworks/libFLAC.dylib",
                 "libFLAC.14.dylib",
                 "libFLAC.12.dylib",
                 "libFLAC.dylib",
@@ -69,12 +82,17 @@ fn load_flac_lib() -> io::Result<&'static FlacLib> {
                 "/opt/homebrew/lib/libFLAC.14.dylib",
                 "/opt/homebrew/lib/libFLAC.12.dylib",
                 "/usr/local/lib/libFLAC.dylib",
+                "/usr/local/lib/libFLAC.14.dylib",
                 "/usr/local/lib/libFLAC.12.dylib",
-            ]
+            ] {
+                candidates.push(c.to_string());
+            }
         } else if cfg!(target_os = "windows") {
-            &["FLAC.dll", "libFLAC.dll", "libFLAC-14.dll", "libFLAC-12.dll"]
+            for c in ["FLAC.dll", "libFLAC.dll", "libFLAC-14.dll", "libFLAC-12.dll"] {
+                candidates.push(c.to_string());
+            }
         } else {
-            &[
+            for c in [
                 "libFLAC.so.14",
                 "libFLAC.so.12",
                 "libFLAC.so",
@@ -82,12 +100,16 @@ fn load_flac_lib() -> io::Result<&'static FlacLib> {
                 "/usr/lib/x86_64-linux-gnu/libFLAC.so.12",
                 "/usr/lib/aarch64-linux-gnu/libFLAC.so.14",
                 "/usr/lib/aarch64-linux-gnu/libFLAC.so.12",
-            ]
-        };
+            ] {
+                candidates.push(c.to_string());
+            }
+        }
 
         let mut handle = ptr::null_mut();
-        for &cand in candidates {
-            let c = CString::new(cand).unwrap();
+        for cand in &candidates {
+            let Ok(c) = CString::new(cand.as_str()) else {
+                continue;
+            };
             #[cfg(unix)]
             {
                 handle = dlopen(c.as_ptr(), 2);

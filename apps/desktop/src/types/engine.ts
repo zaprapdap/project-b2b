@@ -64,6 +64,21 @@ export interface MonitorConfigPatch {
   muted?: boolean;
 }
 
+export type TalkbackMode = "muted" | "push_to_talk" | "open_mic";
+export type NoiseGatePreset = "quiet_room" | "booth" | "loud_club";
+
+export interface TalkbackConfigPatch {
+  mode?: TalkbackMode;
+  pttActive?: boolean;
+  onAir?: boolean;
+  allowPartnerOnAir?: boolean;
+  duckingEnabled?: boolean;
+  gatePreset?: NoiseGatePreset;
+  micGainDb?: number;
+  partnerGainDb?: number;
+  partnerMuted?: boolean;
+}
+
 export interface DesktopPreferencesDto {
   signaling_url: string | null;
   dj_name: string;
@@ -71,6 +86,11 @@ export interface DesktopPreferencesDto {
   selected_input_id: string;
   selected_output_id: string;
   selected_broadcast_output_id: string;
+  selected_mic_id: string;
+  talkback_gate_preset: string;
+  talkback_ducking_enabled: boolean;
+  talkback_mic_gain_db: number;
+  talkback_partner_gain_db: number;
   monitor_mode: string;
   monitor_remote_gain_db: number;
   monitor_local_gain_db: number;
@@ -129,6 +149,26 @@ export interface EngineSnapshotDto {
   monitor_muted: boolean;
   monitor_feedback_blocked: boolean;
   monitor_loopback_conflict: boolean;
+
+  mic_device_id: string;
+  mic_device_name: string;
+  mic_stream_open: boolean;
+  mic_same_as_dj_input: boolean;
+  talkback_mode: string;
+  talkback_ptt_active: boolean;
+  talkback_on_air: boolean;
+  talkback_allow_partner_on_air: boolean;
+  talkback_ducking_enabled: boolean;
+  talkback_gate_preset: string;
+  talkback_mic_gain_db: number;
+  talkback_partner_gain_db: number;
+  talkback_partner_muted: boolean;
+  talkback_local_speaking: boolean;
+  talkback_local_level_db: number;
+  talkback_partner_speaking: boolean;
+  talkback_partner_on_air: boolean;
+  talkback_partner_level_db: number;
+  talkback_ducking_gr_db: number;
 
   recording_active: boolean;
   recording_format: string;

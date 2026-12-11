@@ -1,21 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Platform virtual audio status and installer integration.
+//! Platform virtual cable helper & clean, jargon-free OBS routing status.
 //!
-//! - **Windows (v0.3.0+):** Retires the unsigned custom `B2BMaster.sys` kernel driver completely.
-//!   Windows DJs keep Secure Boot ON with zero driver installs via B2B Connect's built-in
-//!   **Master Broadcast Output** (auto-detecting free, Microsoft-signed VB-Cable / VoiceMeeter
-//!   or routing to any spare output / OBS Application Audio Capture).
-//! - **macOS:** Keeps the native user-space `B2BMaster.driver` Core Audio HAL plug-in (no kernel
-//!   extension needed) and its `B2BMaster-macOS.pkg` installer.
-//! - **Linux:** Uses the shared-memory ring and PipeWire / ALSA monitor sources without a kernel driver.
+//! - **Windows:** Guides DJs to free **VB-Cable** (`https://vb-audio.com/Cable/`) or OBS Studio's
+//!   built-in Application Audio Capture.
+//! - **macOS:** Guides DJs to free **BlackHole 2ch** (`https://existential.audio/blackhole/`) or
+//!   OBS Studio's built-in Application Audio Capture.
+//! - **Linux:** Works with PipeWire / ALSA virtual outputs or monitor sources.
 
+#[cfg(target_os = "macos")]
+use b2b_audio_playback::broadcast::BLACKHOLE_OFFICIAL_URL;
+#[cfg(not(target_os = "macos"))]
 use b2b_audio_playback::broadcast::VB_CABLE_OFFICIAL_URL;
 use b2b_telemetry::DiagnosticLog;
-#[cfg(not(target_os = "windows"))]
-use b2b_virtual_audio::is_b2b_master_device_installed;
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "macos")]
-use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriverInstallerStatusDto {
@@ -28,19 +25,7 @@ pub struct DriverInstallerStatusDto {
     pub message: String,
 }
 
-#[cfg(target_os = "macos")]
-fn find_macos_driver_pkg() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("..").join("Resources").join("B2BMaster-macOS.pkg"));
-            candidates.push(dir.join("B2BMaster-macOS.pkg"));
-        }
-    }
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-/// Inspect OS virtual audio readiness honestly.
+/// Inspect platform virtual-cable guidance cleanly without OS/driver jargon.
 pub fn inspect_driver_installer() -> DriverInstallerStatusDto {
     #[cfg(target_os = "windows")]
     {
@@ -51,108 +36,78 @@ pub fn inspect_driver_installer() -> DriverInstallerStatusDto {
             installer_path: None,
             can_install: false,
             can_uninstall: false,
-            message: "Windows uses B2B Connect's zero-driver Master Broadcast Output (Secure Boot safe — no custom .sys driver required). Select VB-Cable (CABLE Input) or any playback device in Audio Setup Step 5."
+            message: "For OBS Studio or Streamlabs, install free VB-Cable and pick 'CABLE Input' in Audio Setup Step 5 — or use OBS Application Audio Capture directly."
                 .into(),
         }
     }
 
     #[cfg(target_os = "macos")]
     {
-        let installed = is_b2b_master_device_installed();
-        let pkg = find_macos_driver_pkg();
-        let installer_available = pkg.is_some();
-        let message = if installed {
-            "B2B Master Core Audio HAL plug-in is installed and ready for OBS Studio.".into()
-        } else if installer_available {
-            "Click 'Install B2B Master Driver' to open the macOS installer package (B2BMaster-macOS.pkg)."
-                .into()
-        } else {
-            "Download B2BMaster-driver-macos-universal.tar.gz from the GitHub Release and copy B2BMaster.driver into /Library/Audio/Plug-Ins/HAL/ (or run drivers/macos/scripts/install_macos_driver.sh in a developer build)."
-                .into()
-        };
-
         DriverInstallerStatusDto {
             platform: "macos".into(),
-            installed,
-            installer_available,
-            installer_path: pkg.map(|p| p.display().to_string()),
-            can_install: installer_available,
-            can_uninstall: false,
-            message,
-        }
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let installed = is_b2b_master_device_installed();
-        DriverInstallerStatusDto {
-            platform: "linux".into(),
-            installed,
+            installed: false,
             installer_available: false,
             installer_path: None,
             can_install: false,
             can_uninstall: false,
-            message: "On Linux, B2B Connect writes to the shared-memory ring and works with PipeWire/ALSA monitor sources without a separate kernel driver installer."
+            message: "For OBS Studio or Streamlabs, install free BlackHole 2ch and pick 'BlackHole 2ch' in Audio Setup Step 5 — or use OBS Application Audio Capture directly."
                 .into(),
         }
-    }
-}
-
-/// Launch the native platform virtual audio installer (macOS Core Audio HAL `.pkg` only).
-pub fn launch_driver_installer(action: &str, log: &DiagnosticLog) -> Result<String, String> {
-    if !matches!(action, "install" | "repair" | "uninstall") {
-        return Err(format!("unsupported driver action '{}'", action));
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let _ = log;
-        Err(
-            "Windows no longer requires a custom B2BMaster.sys kernel driver (v0.3.0+). Pick VB-Cable (CABLE Input) or any playback output in Audio & Wizard -> Step 5."
-                .into(),
-        )
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        if action == "uninstall" {
-            return Err(
-                "To uninstall B2B Master on macOS, run drivers/macos/scripts/uninstall_macos_driver.sh."
-                    .into(),
-            );
-        }
-        let Some(pkg) = find_macos_driver_pkg() else {
-            return Err(
-                "B2BMaster-macOS.pkg was not found inside the application bundle. Download B2BMaster-driver-macos-universal.tar.gz from the GitHub Release or run drivers/macos/scripts/install_macos_driver.sh."
-                    .into(),
-            );
-        };
-        let status = std::process::Command::new("open")
-            .arg(&pkg)
-            .status()
-            .map_err(|e| format!("failed to open {}: {}", pkg.display(), e))?;
-        if !status.success() {
-            return Err(format!(
-                "macOS Installer launcher exited with status {} for {}",
-                status,
-                pkg.display()
-            ));
-        }
-        log.info("driver", format!("Opened macOS driver installer {}", pkg.display()));
-        Ok("Opened B2BMaster-macOS.pkg in macOS Installer.".into())
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = log;
-        Err("No separate virtual audio driver installer is needed on Linux.".into())
+        DriverInstallerStatusDto {
+            platform: "linux".into(),
+            installed: false,
+            installer_available: false,
+            installer_path: None,
+            can_install: false,
+            can_uninstall: false,
+            message: "Select a PipeWire / ALSA virtual output or monitor source in Audio Setup Step 5 to feed OBS Studio."
+                .into(),
+        }
     }
 }
 
-/// Safely open the hardcoded official VB-Cable download page (`https://vb-audio.com/Cable/`)
-/// in the user's default browser. Strictly hardcoded HTTPS URL — never accepts user input.
+/// Legacy command stub kept for backwards compatibility; virtual audio routing now uses
+/// VB-Cable (Windows), BlackHole 2ch (macOS), or OBS Application Audio Capture.
+pub fn launch_driver_installer(action: &str, log: &DiagnosticLog) -> Result<String, String> {
+    let _ = log;
+    if !matches!(action, "install" | "repair" | "uninstall") {
+        return Err(format!("unsupported action '{}'", action));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Err(
+            "Install free BlackHole 2ch and select it in Audio & Wizard -> Step 5, or use OBS Application Audio Capture."
+                .into(),
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Err(
+            "Install free VB-Cable and select 'CABLE Input' in Audio & Wizard -> Step 5, or use OBS Application Audio Capture."
+                .into(),
+        )
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Err("Select a PipeWire or ALSA virtual output in Audio & Wizard -> Step 5.".into())
+    }
+}
+
+/// Safely open the platform's official free virtual audio cable website in the user's default browser:
+/// - Windows: `https://vb-audio.com/Cable/` (VB-Cable)
+/// - macOS: `https://existential.audio/blackhole/` (BlackHole 2ch)
+/// - Linux: `https://vb-audio.com/Cable/`
+///
+/// Strictly hardcoded HTTPS URLs — never accepts arbitrary user input.
 /// Must be called from a background blocking thread (never the UI thread).
-pub fn open_vb_cable_website(log: &DiagnosticLog) -> Result<String, String> {
+pub fn open_virtual_cable_website(log: &DiagnosticLog) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         use std::ffi::c_void;
@@ -232,17 +187,20 @@ pub fn open_vb_cable_website(log: &DiagnosticLog) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
         let status = std::process::Command::new("open")
-            .arg(VB_CABLE_OFFICIAL_URL)
+            .arg(BLACKHOLE_OFFICIAL_URL)
             .status()
-            .map_err(|e| format!("failed to open {}: {}", VB_CABLE_OFFICIAL_URL, e))?;
+            .map_err(|e| format!("failed to open {}: {}", BLACKHOLE_OFFICIAL_URL, e))?;
         if !status.success() {
             return Err(format!(
                 "Could not open browser automatically (status {}). Visit {} in your browser.",
-                status, VB_CABLE_OFFICIAL_URL
+                status, BLACKHOLE_OFFICIAL_URL
             ));
         }
-        log.info("audio", "Opened official VB-Cable download page");
-        Ok(format!("Opened {} in your browser.", VB_CABLE_OFFICIAL_URL))
+        log.info("audio", "Opened official BlackHole 2ch download page");
+        Ok(format!(
+            "Opened {} in your browser.",
+            BLACKHOLE_OFFICIAL_URL
+        ))
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -257,7 +215,12 @@ pub fn open_vb_cable_website(log: &DiagnosticLog) -> Result<String, String> {
                 status, VB_CABLE_OFFICIAL_URL
             ));
         }
-        log.info("audio", "Opened official VB-Cable download page");
+        log.info("audio", "Opened official virtual cable download page");
         Ok(format!("Opened {} in your browser.", VB_CABLE_OFFICIAL_URL))
     }
+}
+
+/// Alias kept for backwards compatibility with v0.3.0 command callers.
+pub fn open_vb_cable_website(log: &DiagnosticLog) -> Result<String, String> {
+    open_virtual_cable_website(log)
 }

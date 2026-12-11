@@ -16,7 +16,6 @@ interface Props {
   devices: DeviceInventoryDto;
   diagnostics: DiagnosticDto[];
   driverStatus: DriverInstallerStatusDto | null;
-  driverBusy: boolean;
   selectedInput: string;
   selectedOutput: string;
   selectedBroadcastOutput: string;
@@ -26,15 +25,14 @@ interface Props {
   stepRequestNonce?: number;
   onSelectDjApp: (appId: DjAppPresetId) => void;
   onSelectDevices: (inputId: string, outputId: string) => void;
+  onSelectMicDevice: (micId: string) => void;
   onSelectBroadcastOutput: (outputId: string) => void;
   onAutoDetectVirtualCable: () => void;
-  onOpenVbCableWebsite: () => void;
+  onOpenVirtualCableWebsite: () => void;
   onTriggerTestTone: () => void;
   onSetMonitorConfig: (patch: MonitorConfigPatch) => void;
   onSetProfile: (profile: string) => void;
   onRunDiagnostics: () => void;
-  onDriverAction: (action: "install" | "repair" | "uninstall") => void;
-  onRefreshDriverStatus: () => void;
   onGoToSync: () => void;
 }
 
@@ -108,7 +106,7 @@ function getAudioRoutingGuide(appId: DjAppPresetId, platform: string): {
         title: "VirtualDJ Audio Routing",
         bullets: [
           "In VirtualDJ Settings -> Audio, send Master to your controller/shared 48 kHz output and Headphones to your cue channels.",
-          "Select the controller loopback or WASAPI/Core Audio Master capture below.",
+          "Select the controller loopback or shared Master capture below.",
         ],
       };
     case "mixxx":
@@ -135,7 +133,6 @@ export const AudioWizard: React.FC<Props> = ({
   devices,
   diagnostics,
   driverStatus,
-  driverBusy,
   selectedInput,
   selectedOutput,
   selectedBroadcastOutput,
@@ -145,15 +142,14 @@ export const AudioWizard: React.FC<Props> = ({
   stepRequestNonce = 0,
   onSelectDjApp,
   onSelectDevices,
+  onSelectMicDevice,
   onSelectBroadcastOutput,
   onAutoDetectVirtualCable,
-  onOpenVbCableWebsite,
+  onOpenVirtualCableWebsite,
   onTriggerTestTone,
   onSetMonitorConfig,
   onSetProfile,
   onRunDiagnostics,
-  onDriverAction,
-  onRefreshDriverStatus,
   onGoToSync,
 }) => {
   const [step, setStep] = useState<number>(initialStep);
@@ -165,9 +161,11 @@ export const AudioWizard: React.FC<Props> = ({
   }, [initialStep, stepRequestNonce]);
 
   const platform = driverStatus?.platform ?? "";
-  const isWin = platform === "windows";
   const isMac = platform === "macos";
-  const isLinux = platform !== "" && !isWin && !isMac;
+  const cableBrand = isMac ? "BlackHole 2ch" : "VB-Cable";
+  const cableInputName = isMac ? "BlackHole 2ch" : "CABLE Input";
+  const cableObsSourceName = isMac ? "BlackHole 2ch" : "CABLE Output";
+
   const hasDefaultInput = devices.inputs.some((d) => d.id === "default");
   const hasSelectedInput =
     selectedInput === "default" || devices.inputs.some((d) => d.id === selectedInput);
@@ -176,14 +174,26 @@ export const AudioWizard: React.FC<Props> = ({
     selectedOutput === "default" || devices.outputs.some((d) => d.id === selectedOutput);
   const hasSelectedBroadcast =
     selectedBroadcastOutput === "none" ||
+    selectedBroadcastOutput === "auto" ||
     devices.outputs.some((d) => d.id === selectedBroadcastOutput);
+
+  const micCandidates = devices.inputs.filter(
+    (d) =>
+      !d.is_b2b_master &&
+      d.kind !== "SystemLoopback" &&
+      !d.id.toLowerCase().includes("loopback")
+  );
+  const hasMicSelected =
+    snapshot.mic_device_id !== "" && snapshot.mic_device_id.toLowerCase() !== "none";
+  const hasSelectedMicInList =
+    !hasMicSelected || micCandidates.some((d) => d.id === snapshot.mic_device_id);
 
   const steps = [
     "1. DJ Audio Input",
     "2. Local Monitoring",
     "3. Incoming Signal",
     "4. Outgoing Stream",
-    isMac ? "5. B2B Master Device" : "5. Broadcast Output",
+    "5. OBS & Stream Output",
     "6. OBS Studio Check",
   ];
   const routingGuide = getAudioRoutingGuide(preferredDjApp, platform);
@@ -215,7 +225,7 @@ export const AudioWizard: React.FC<Props> = ({
           ))}
         </div>
 
-        {/* STEP 1: DJ Audio Input */}
+        {/* STEP 1: DJ Audio Input (+ Optional Booth Talkback Mic) */}
         {step === 0 && (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div>
@@ -242,6 +252,14 @@ export const AudioWizard: React.FC<Props> = ({
               </div>
             </div>
 
+            {isMac && (
+              <div className="pill" style={{ whiteSpace: "normal", lineHeight: 1.45 }}>
+                Tip for Mac DJs: macOS labels all audio inputs (including USB DJ controllers and
+                mixers) as &ldquo;Microphone&rdquo; in permission pop-ups. Click{" "}
+                <strong>Allow</strong> so B2B Connect can hear your decks.
+              </div>
+            )}
+
             <div>
               <label className="field-label" htmlFor="dj-input-select">
                 DJ Software Output / Capture Device
@@ -263,6 +281,35 @@ export const AudioWizard: React.FC<Props> = ({
                     [{d.host_api}] {d.name} ({d.channels}ch @ {d.sample_rate} Hz)
                   </option>
                 ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="field-label" htmlFor="wizard-mic-select">
+                Optional: Booth Talkback Microphone (Talk to your partner or MC On-Air)
+              </label>
+              <select
+                id="wizard-mic-select"
+                className="select"
+                value={hasMicSelected ? snapshot.mic_device_id : "none"}
+                onChange={(e) => onSelectMicDevice(e.target.value)}
+              >
+                <option value="none">Off (No Booth Mic)</option>
+                {!hasSelectedMicInList && (
+                  <option value={snapshot.mic_device_id}>
+                    Disconnected Mic ({snapshot.mic_device_name})
+                  </option>
+                )}
+                {micCandidates.map((d) => {
+                  const matchesDj =
+                    d.id === selectedInput || (selectedInput === "default" && d.is_default);
+                  return (
+                    <option key={d.id} value={d.id} disabled={matchesDj}>
+                      [{d.host_api}] {d.name}
+                      {matchesDj ? " (In use for DJ Music)" : ""}
+                    </option>
+                  );
+                })}
               </select>
             </div>
           </div>
@@ -333,7 +380,8 @@ export const AudioWizard: React.FC<Props> = ({
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <p style={{ color: "var(--text-secondary)" }}>
               Choose your Opus 48 kHz stereo quality profile. B2B Connect always prioritizes
-              uninterrupted music over excessive bitrate and never applies voice echo cancellation.
+              uninterrupted music over excessive bitrate and never applies voice echo cancellation
+              to your DJ tracks.
             </p>
             <div className="grid-3">
               {[
@@ -368,255 +416,126 @@ export const AudioWizard: React.FC<Props> = ({
           </div>
         )}
 
-        {/* STEP 5: Broadcast Output (Zero-Driver Windows / Native HAL macOS / PipeWire Linux) */}
+        {/* STEP 5: Unified OBS & Stream Output (VB-Cable on Windows, BlackHole 2ch on macOS) */}
         {step === 4 && (
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            {platform === "" && (
-              <div className="pill">Detecting operating system audio backend...</div>
-            )}
+            <p style={{ color: "var(--text-secondary)" }}>
+              Send your combined 48 kHz stereo Master Mix straight to OBS Studio, Streamlabs,
+              Audacity, or Reaper.
+            </p>
 
-            {isWin && (
-              <>
-                <p style={{ color: "var(--text-secondary)" }}>
-                  Send your combined 48 kHz stereo Master Mix straight to OBS Studio, Audacity, or
-                  Reaper — <strong>zero unsigned drivers, Windows Secure Boot stays ON</strong>.
-                </p>
-
-                {snapshot.virtual_cable_detected_name ? (
-                  <div className="pill ok" style={{ alignSelf: "flex-start" }}>
-                    Virtual Patch Cable Detected: {snapshot.virtual_cable_detected_name} (Secure
-                    Boot Safe)
-                  </div>
-                ) : (
-                  <div className="grid-2">
-                    <div className="broadcast-option-card">
-                      <h3>Option 1: Free Signed Virtual Cable (Best for OBS)</h3>
-                      <p>
-                        Install free, Microsoft-signed <strong>VB-Cable</strong> as a silent patch
-                        cord straight into OBS, Audacity, or Reaper. Keeps Windows Secure Boot ON.
-                      </p>
-                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
-                        <button
-                          type="button"
-                          className="btn primary"
-                          onClick={onOpenVbCableWebsite}
-                        >
-                          Get Free VB-Cable -&gt;
-                        </button>
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={onAutoDetectVirtualCable}
-                        >
-                          Refresh &amp; Auto-Detect
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="broadcast-option-card">
-                      <h3>Option 2: Zero Extra Installs</h3>
-                      <p>
-                        Route Master Broadcast Output below to any spare playback device (e.g.
-                        monitor HDMI audio or spare interface out), or leave it{" "}
-                        <strong>Off</strong> and use OBS Studio&apos;s built-in{" "}
-                        <strong>Application Audio Capture</strong>.
-                      </p>
-                    </div>
-                  </div>
-                )}
-
-                <div>
-                  <label className="field-label" htmlFor="broadcast-output-select">
-                    Master Broadcast Output Device (Independent of Local Headphones)
-                  </label>
-                  <select
-                    id="broadcast-output-select"
-                    className="select"
-                    value={selectedBroadcastOutput}
-                    onChange={(e) => onSelectBroadcastOutput(e.target.value)}
-                  >
-                    <option value="none">
-                      Off (Use OBS Application Audio Capture / 3-Track Recording Only)
-                    </option>
-                    {!hasSelectedBroadcast && (
-                      <option value={selectedBroadcastOutput}>
-                        Disconnected Device ({selectedBroadcastOutput})
-                      </option>
-                    )}
-                    {devices.outputs.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        [{d.host_api}] {d.name}
-                        {isVirtualCableName(d.name) ? " (Recommended)" : ""} ({d.channels}ch @{" "}
-                        {d.sample_rate} Hz)
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                {snapshot.broadcast_feedback_blocked && (
-                  <div className="error-banner" style={{ fontSize: 12.5 }}>
-                    <strong>Broadcast Feedback Loop Blocked:</strong> Your DJ capture input is
-                    capturing loopback from this same output device. Choose{" "}
-                    <code>CABLE Input</code> or a different playback device.
-                  </div>
-                )}
-
-                {!snapshot.broadcast_feedback_blocked && snapshot.broadcast_same_as_monitor && (
-                  <div className="warn-banner" style={{ fontSize: 12.5 }}>
-                    Heads-up: Your Master Broadcast Output and Local Booth Monitor are set to the
-                    same device. To avoid double volume in your headphones—and keep monitor changes
-                    out of OBS—pick <code>CABLE Input</code> or a separate spare output.
-                  </div>
-                )}
-
-                <div>
-                  <span className="field-label">
-                    Live Master Broadcast Bus Meter (DJ 1 + DJ 2)
-                  </span>
-                  <StereoMeterBar meter={snapshot.master_meter} />
-                </div>
-
-                <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-                  <button
-                    type="button"
-                    className="btn primary"
-                    disabled={snapshot.session_active || snapshot.broadcast_test_tone_active}
-                    onClick={onTriggerTestTone}
-                  >
-                    {snapshot.broadcast_test_tone_active
-                      ? "Playing 2s L -> R Pulse..."
-                      : "Test OBS Feed (2s L/R Pulse)"}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={onAutoDetectVirtualCable}
-                  >
-                    Refresh &amp; Auto-Detect Cable
-                  </button>
-                </div>
-              </>
-            )}
-
-            {isMac && (
-              <>
-                <p style={{ color: "var(--text-secondary)" }}>
-                  Verify that the native user-space <strong>B2B Master</strong> Core Audio device is
-                  installed for OBS Studio (no kernel extension needed), or optionally pick a
-                  secondary playback output (such as BlackHole).
-                </p>
-                <div className={snapshot.b2b_master_installed ? "pill ok" : "warn-banner"}>
-                  {snapshot.b2b_master_installed
-                    ? "B2B Master Core Audio virtual device is installed and visible to OBS."
-                    : "B2B Master Core Audio virtual device is not currently detected in macOS audio devices."}
-                </div>
-                {driverStatus && (
-                  <p style={{ fontSize: 12.5, color: "var(--text-secondary)", margin: 0 }}>
-                    {driverStatus.message}
+            {snapshot.virtual_cable_detected_name ? (
+              <div className="pill ok" style={{ alignSelf: "flex-start" }}>
+                Virtual Cable Ready: {snapshot.virtual_cable_detected_name}
+              </div>
+            ) : (
+              <div className="grid-2">
+                <div className="broadcast-option-card">
+                  <h3>Option 1: Free {cableBrand} (Best for OBS)</h3>
+                  <p>
+                    Install free <strong>{cableBrand}</strong> as a dedicated stereo patch cable
+                    straight into OBS Studio, Audacity, or Reaper.
                   </p>
-                )}
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
-                  <button
-                    type="button"
-                    className="btn primary"
-                    disabled={driverBusy || !driverStatus?.can_install}
-                    onClick={() =>
-                      onDriverAction(snapshot.b2b_master_installed ? "repair" : "install")
-                    }
-                  >
-                    {driverBusy
-                      ? "Running Driver Setup..."
-                      : snapshot.b2b_master_installed
-                        ? "Repair B2B Master Driver"
-                        : "Install B2B Master Driver"}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={driverBusy}
-                    onClick={onRefreshDriverStatus}
-                  >
-                    Refresh Status
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={snapshot.session_active || snapshot.broadcast_test_tone_active}
-                    onClick={onTriggerTestTone}
-                  >
-                    {snapshot.broadcast_test_tone_active
-                      ? "Playing L -> R Pulse..."
-                      : "Test OBS Feed (2s L/R)"}
-                  </button>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={onOpenVirtualCableWebsite}
+                    >
+                      Get Free {cableBrand} -&gt;
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={onAutoDetectVirtualCable}
+                    >
+                      Refresh &amp; Auto-Detect
+                    </button>
+                  </div>
                 </div>
-                <div>
-                  <label className="field-label" htmlFor="mac-broadcast-output-select">
-                    Optional Additional Broadcast Playback Output (e.g. BlackHole / Interface)
-                  </label>
-                  <select
-                    id="mac-broadcast-output-select"
-                    className="select"
-                    value={selectedBroadcastOutput}
-                    onChange={(e) => onSelectBroadcastOutput(e.target.value)}
-                  >
-                    <option value="none">Use Native B2B Master Core Audio Device Only</option>
-                    {!hasSelectedBroadcast && (
-                      <option value={selectedBroadcastOutput}>
-                        Disconnected Device ({selectedBroadcastOutput})
-                      </option>
-                    )}
-                    {devices.outputs.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        [{d.host_api}] {d.name} ({d.channels}ch @ {d.sample_rate} Hz)
-                      </option>
-                    ))}
-                  </select>
+
+                <div className="broadcast-option-card">
+                  <h3>Option 2: OBS Application Audio Capture</h3>
+                  <p>
+                    No extra install needed: leave OBS Output <strong>Off</strong> below and capture{" "}
+                    <strong>B2B Connect</strong> directly inside OBS Studio using{" "}
+                    <strong>{isMac ? "macOS Application Audio Capture" : "Application Audio Capture"}</strong>{" "}
+                    (or route to any spare playback device).
+                  </p>
                 </div>
-              </>
+              </div>
             )}
 
-            {isLinux && (
-              <>
-                <div className="pill">
-                  Linux shared-memory / PipeWire monitor mode active (no kernel driver required).
-                </div>
-                <div>
-                  <label className="field-label" htmlFor="linux-broadcast-output-select">
-                    Optional Dedicated Broadcast Playback Output
-                  </label>
-                  <select
-                    id="linux-broadcast-output-select"
-                    className="select"
-                    value={selectedBroadcastOutput}
-                    onChange={(e) => onSelectBroadcastOutput(e.target.value)}
-                  >
-                    <option value="none">Shared-Memory / PipeWire Only</option>
-                    {!hasSelectedBroadcast && (
-                      <option value={selectedBroadcastOutput}>
-                        Disconnected Device ({selectedBroadcastOutput})
-                      </option>
-                    )}
-                    {devices.outputs.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        [{d.host_api}] {d.name} ({d.channels}ch @ {d.sample_rate} Hz)
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div style={{ display: "flex", gap: 10 }}>
-                  <button
-                    type="button"
-                    className="btn primary"
-                    disabled={snapshot.session_active || snapshot.broadcast_test_tone_active}
-                    onClick={onTriggerTestTone}
-                  >
-                    {snapshot.broadcast_test_tone_active
-                      ? "Playing L -> R Pulse..."
-                      : "Test OBS Feed (2s L/R)"}
-                  </button>
-                </div>
-              </>
+            <div>
+              <label className="field-label" htmlFor="broadcast-output-select">
+                OBS &amp; Stream Output Device (Independent of Local Headphones)
+              </label>
+              <select
+                id="broadcast-output-select"
+                className="select"
+                value={selectedBroadcastOutput}
+                onChange={(e) => onSelectBroadcastOutput(e.target.value)}
+              >
+                <option value="none">
+                  Off (Use OBS Application Audio Capture / 3-Track Recording Only)
+                </option>
+                {!hasSelectedBroadcast && (
+                  <option value={selectedBroadcastOutput}>
+                    Disconnected Device ({selectedBroadcastOutput})
+                  </option>
+                )}
+                {devices.outputs.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    [{d.host_api}] {d.name}
+                    {isVirtualCableName(d.name) ? " (Recommended)" : ""} ({d.channels}ch @{" "}
+                    {d.sample_rate} Hz)
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {snapshot.broadcast_feedback_blocked && (
+              <div className="error-banner" style={{ fontSize: 12.5 }}>
+                <strong>Broadcast Feedback Loop Blocked:</strong> Your DJ capture input is capturing
+                loopback from this same output device. Choose <code>{cableInputName}</code> or a
+                different playback device.
+              </div>
             )}
+
+            {!snapshot.broadcast_feedback_blocked && snapshot.broadcast_same_as_monitor && (
+              <div className="warn-banner" style={{ fontSize: 12.5 }}>
+                Heads-up: Your OBS &amp; Stream Output and Local Booth Monitor are set to the same
+                device. To avoid double volume in your headphones—and keep monitor changes out of
+                OBS—pick <code>{cableInputName}</code> or a separate spare output.
+              </div>
+            )}
+
+            <div>
+              <span className="field-label">
+                Live Master Broadcast Bus Meter (DJ 1 + DJ 2 + On-Air Mic)
+              </span>
+              <StereoMeterBar meter={snapshot.master_meter} />
+            </div>
+
+            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={snapshot.session_active || snapshot.broadcast_test_tone_active}
+                onClick={onTriggerTestTone}
+              >
+                {snapshot.broadcast_test_tone_active
+                  ? "Playing 2s L -> R Pulse..."
+                  : "Test OBS Feed (2s L/R Pulse)"}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={onAutoDetectVirtualCable}
+              >
+                Refresh &amp; Auto-Detect Cable
+              </button>
+            </div>
           </div>
         )}
 
@@ -663,27 +582,7 @@ export const AudioWizard: React.FC<Props> = ({
                   moves in sync with B2B Connect.
                 </li>
               </ol>
-            ) : isWin ? (
-              <ol style={{ paddingLeft: 20, color: "var(--text-primary)", display: "grid", gap: 6 }}>
-                <li>
-                  <strong>Option A (Zero Installs — OBS 28+ on Win 10/11):</strong> In OBS Sources,
-                  click <strong>+</strong> -&gt; <strong>Application Audio Capture (BETA)</strong>,
-                  pick Window: <strong>B2B Connect</strong>, and set Booth Monitor (Step 2) to{" "}
-                  <strong>Master Mix</strong>.
-                </li>
-                <li>
-                  <strong>Option B (Cleanest Separation):</strong> Go back to Step 5, install free
-                  signed <strong>VB-Cable</strong>, and select <strong>CABLE Input</strong> so OBS
-                  captures <strong>CABLE Output</strong> completely separately from your headphones.
-                </li>
-                <li>
-                  Confirm OBS Settings -&gt; Audio -&gt; Sample Rate is set to <strong>48 kHz</strong>.
-                </li>
-                <li>
-                  Click <strong>Test OBS Feed</strong> below to verify clean Left/Right stereo bars.
-                </li>
-              </ol>
-            ) : (
+            ) : snapshot.b2b_master_installed ? (
               <ol style={{ paddingLeft: 20, color: "var(--text-primary)", display: "grid", gap: 6 }}>
                 <li>
                   Open OBS Studio and set Settings -&gt; Audio -&gt; Sample Rate to{" "}
@@ -698,6 +597,30 @@ export const AudioWizard: React.FC<Props> = ({
                 <li>
                   Click <strong>Test OBS Feed</strong> below and confirm OBS&apos;s audio mixer bar
                   moves in sync with B2B Connect&apos;s Master Meter.
+                </li>
+              </ol>
+            ) : (
+              <ol style={{ paddingLeft: 20, color: "var(--text-primary)", display: "grid", gap: 6 }}>
+                <li>
+                  <strong>Option A (OBS Built-In — OBS 28+):</strong> In OBS Sources, click{" "}
+                  <strong>+</strong> -&gt;{" "}
+                  <strong>
+                    {isMac ? "macOS Application Audio Capture" : "Application Audio Capture (BETA)"}
+                  </strong>
+                  , pick <strong>B2B Connect</strong>, and set Booth Monitor (Step 2) to{" "}
+                  <strong>Master Mix</strong>.
+                </li>
+                <li>
+                  <strong>Option B (Dedicated Virtual Cable):</strong> Go back to Step 5, install
+                  free <strong>{cableBrand}</strong>, and select <strong>{cableInputName}</strong>{" "}
+                  so OBS captures <strong>{cableObsSourceName}</strong> completely separately from
+                  your headphones.
+                </li>
+                <li>
+                  Confirm OBS Settings -&gt; Audio -&gt; Sample Rate is set to <strong>48 kHz</strong>.
+                </li>
+                <li>
+                  Click <strong>Test OBS Feed</strong> below to verify clean Left/Right stereo bars.
                 </li>
               </ol>
             )}

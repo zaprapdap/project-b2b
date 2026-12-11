@@ -190,6 +190,7 @@ fn full_b2b_session_audio_mixer_virtual_master_recording_and_sync() {
 
 #[test]
 fn cancellable_host_wait_dynamic_profile_and_shared_controls() {
+    use b2b_audio_engine::TalkbackControls;
     use b2b_audio_mixer::{ChannelControls, MasterControls};
     use b2b_audio_playback::MonitorControls;
     use b2b_node::{wait_for_peer_joined, RuntimeSharedControls};
@@ -212,6 +213,7 @@ fn cancellable_host_wait_dynamic_profile_and_shared_controls() {
     let dj2_ctrl = ChannelControls::new("dj2", 0.0);
     let master_ctrl = MasterControls::new();
     let monitor_ctrl = MonitorControls::new();
+    let talkback_ctrl = TalkbackControls::new();
     let vm = VirtualMasterProducer::open_at(&shm_path).unwrap();
 
     let shared = RuntimeSharedControls {
@@ -219,6 +221,7 @@ fn cancellable_host_wait_dynamic_profile_and_shared_controls() {
         dj2_ctrl: Arc::clone(&dj2_ctrl),
         master_ctrl: Arc::clone(&master_ctrl),
         monitor_ctrl: Arc::clone(&monitor_ctrl),
+        talkback_ctrl: Arc::clone(&talkback_ctrl),
         virtual_master: Some(vm),
         sync_role: SyncRole::Master,
         sync_mode: b2b_sync_protocol::SyncMode::BpmOnly,
@@ -392,6 +395,170 @@ fn wan_ableton_link_bridge_and_one_click_tempo_lead_handoff() {
         }
         other => panic!("expected ApplyRemote on DJ 1 after handoff, got {:?}", other),
     }
+
+    server.stop();
+}
+
+#[test]
+fn e2e_booth_talkback_privacy_and_on_air_broadcast_gating() {
+    use b2b_audio_engine::TalkbackMode;
+
+    let mut srv_cfg = SignalingServerConfig::default();
+    srv_cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+    let mut server = SignalingServerHandle::start(srv_cfg).unwrap();
+    let ws_url = server.ws_url();
+
+    let (mut host, mut sig1) = B2BPeerRuntime::host_and_connect(
+        &ws_url,
+        "DJ Host (OBS)",
+        AudioQualityProfile::Performance,
+        None,
+    )
+    .unwrap();
+    let invite_url = host.session.invite_url.clone();
+
+    let ws_url_2 = ws_url.clone();
+    let guest_handle = thread::spawn(move || {
+        let (mut guest, mut sig2) = B2BPeerRuntime::join_and_prepare(
+            &ws_url_2,
+            &invite_url,
+            "DJ Guest",
+            AudioQualityProfile::Performance,
+        )
+        .unwrap();
+        guest.negotiate_as_guest(&mut sig2).unwrap();
+        sig2.close();
+        guest
+    });
+
+    host.negotiate_as_host(&mut sig1).unwrap();
+    sig1.close();
+    let mut guest = guest_handle.join().unwrap();
+
+    let spc = host.frame_size().samples_per_channel();
+    let silence = vec![0.0f32; spc * 2];
+
+    for _ in 0..100 {
+        host.process_tick(&silence).unwrap();
+        guest.process_tick(&silence).unwrap();
+        if host.network_metrics().state == TransportState::Connected
+            && guest.network_metrics().state == TransportState::Connected
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(host.network_metrics().state, TransportState::Connected);
+    assert_eq!(guest.network_metrics().state, TransportState::Connected);
+
+    // Prepare pure 600 Hz vocal test tone for Guest's mic (and silent music so leakage is crystal clear!)
+    let mut guest_mic = vec![0.0f32; spc * 2];
+    let mut host_music = vec![0.0f32; spc * 2];
+    for f in 0..spc {
+        let t = f as f32 / 48_000.0;
+        let v = 0.45 * (std::f32::consts::TAU * 600.0 * t).sin();
+        guest_mic[f * 2] = v;
+        guest_mic[f * 2 + 1] = 0.0; // Single-channel XLR Ch-1 mic!
+        let m = 0.50 * (std::f32::consts::TAU * 220.0 * t).sin();
+        host_music[f * 2] = m;
+        host_music[f * 2 + 1] = m;
+    }
+
+    // Phase 1: Guest holds Push-to-Talk in PRIVATE Booth Intercom mode (`on_air = false`).
+    // Host must hear Guest in `partner_voice`, and ZERO voice may leak into `master_broadcast`!
+    guest.talkback_controls.set_mode(TalkbackMode::PushToTalk);
+    guest.talkback_controls.set_ptt_active(true);
+    guest.talkback_controls.set_on_air(false);
+
+    let mut max_partner_voice = 0.0f32;
+    let mut max_broadcast_leak = 0.0f32;
+    for _ in 0..25 {
+        guest
+            .process_tick_with_mic(&silence, Some(&guest_mic))
+            .unwrap();
+        let out = host.process_tick_with_mic(&silence, None).unwrap();
+        let v_pk = out
+            .partner_voice
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        let b_pk = out
+            .master_broadcast
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        max_partner_voice = max_partner_voice.max(v_pk);
+        max_broadcast_leak = max_broadcast_leak.max(b_pk);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        max_partner_voice > 0.15,
+        "Host booth headphones MUST hear Guest's private intercom voice, got peak {}",
+        max_partner_voice
+    );
+    assert!(
+        max_broadcast_leak < 1e-4,
+        "Private Booth Intercom MUST NEVER leak into OBS Broadcast Master, got peak {}",
+        max_broadcast_leak
+    );
+    assert!(host.talkback_controls.is_partner_speaking());
+    assert!(!host.talkback_controls.is_partner_on_air_active());
+
+    // Phase 2: Guest toggles `ON AIR -> Broadcast`, while Host leaves `allow_partner_on_air = false` (safety default!).
+    // Broadcast Master must STILL remain strictly protected!
+    guest.talkback_controls.set_on_air(true);
+    assert!(!host.talkback_controls.is_allow_partner_on_air());
+    let mut blocked_broadcast_peak = 0.0f32;
+    for _ in 0..20 {
+        guest
+            .process_tick_with_mic(&silence, Some(&guest_mic))
+            .unwrap();
+        let out = host.process_tick_with_mic(&silence, None).unwrap();
+        let b_pk = out
+            .master_broadcast
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        blocked_broadcast_peak = blocked_broadcast_peak.max(b_pk);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        blocked_broadcast_peak < 1e-4,
+        "Host safety gate (allow_partner_on_air=false) MUST block Guest ON AIR from OBS, got {}",
+        blocked_broadcast_peak
+    );
+
+    // Phase 3: Host enables `allow_partner_on_air = true` AND plays DJ 1 music.
+    // Guest's ON AIR voice must now enter `master_broadcast` AND trigger smooth -6 dB auto-ducking
+    // while `master_booth` excludes voice so headphones never double-hear partner voice!
+    host.talkback_controls.set_allow_partner_on_air(true);
+    let mut allowed_broadcast_peak = 0.0f32;
+    let mut min_duck_gr_db = 0.0f32;
+    for _ in 0..25 {
+        guest
+            .process_tick_with_mic(&silence, Some(&guest_mic))
+            .unwrap();
+        let out = host.process_tick_with_mic(&host_music, None).unwrap();
+        let b_pk = out
+            .master_broadcast
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        allowed_broadcast_peak = allowed_broadcast_peak.max(b_pk);
+        min_duck_gr_db = min_duck_gr_db.min(host.talkback_controls.ducking_gain_reduction_db());
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        allowed_broadcast_peak > 0.35,
+        "Expected Guest ON AIR voice + ducked music in Broadcast Master, got {}",
+        allowed_broadcast_peak
+    );
+    assert!(
+        min_duck_gr_db < -4.0,
+        "Expected Broadcast Auto-Ducking to dip music (~-6 dB), got {:.2} dB",
+        min_duck_gr_db
+    );
+    assert!(host.talkback_controls.is_partner_on_air_active());
 
     server.stop();
 }

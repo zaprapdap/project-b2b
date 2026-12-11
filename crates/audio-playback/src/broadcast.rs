@@ -6,8 +6,11 @@
 use crate::AudioOutputDevice;
 use std::f32::consts::TAU;
 
-/// Official VB-Audio Cable download URL (never bundled — keeps B2B Connect 100% GPL-3.0-or-later).
+/// Official VB-Audio Cable download URL (Windows recommended virtual cable; never bundled).
 pub const VB_CABLE_OFFICIAL_URL: &str = "https://vb-audio.com/Cable/";
+
+/// Official Existential Audio BlackHole download URL (macOS recommended virtual cable; GPL-3.0).
+pub const BLACKHOLE_OFFICIAL_URL: &str = "https://existential.audio/blackhole/";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BroadcastDeviceKind {
@@ -126,28 +129,36 @@ fn canonical_virtual_bus_key(name: &str) -> Option<String> {
 }
 
 /// Auto-detect the best installed virtual audio cable playback endpoint.
-/// Preference order: VB-Cable (`CABLE Input`) -> VoiceMeeter VAIO -> BlackHole.
+/// On macOS: BlackHole -> VB-Cable -> VoiceMeeter.
+/// On Windows/Linux: VB-Cable (`CABLE Input`) -> VoiceMeeter VAIO -> BlackHole.
 pub fn detect_preferred_virtual_cable(outputs: &[AudioOutputDevice]) -> Option<&AudioOutputDevice> {
-    if let Some(vb) = outputs
-        .iter()
-        .find(|d| classify_broadcast_output(&d.name) == BroadcastDeviceKind::VbCable)
-    {
-        return Some(vb);
+    let order = if cfg!(target_os = "macos") {
+        [
+            BroadcastDeviceKind::BlackHole,
+            BroadcastDeviceKind::VbCable,
+            BroadcastDeviceKind::VoiceMeeter,
+        ]
+    } else {
+        [
+            BroadcastDeviceKind::VbCable,
+            BroadcastDeviceKind::VoiceMeeter,
+            BroadcastDeviceKind::BlackHole,
+        ]
+    };
+    for wanted in order {
+        if let Some(dev) = outputs
+            .iter()
+            .find(|d| classify_broadcast_output(&d.name) == wanted)
+        {
+            return Some(dev);
+        }
     }
-    if let Some(vm) = outputs
-        .iter()
-        .find(|d| classify_broadcast_output(&d.name) == BroadcastDeviceKind::VoiceMeeter)
-    {
-        return Some(vm);
-    }
-    outputs
-        .iter()
-        .find(|d| classify_broadcast_output(&d.name) == BroadcastDeviceKind::BlackHole)
+    None
 }
 
 /// Like [`detect_preferred_virtual_cable`], but skips any virtual cable that would immediately
 /// form a feedback loop with the DJ's currently selected capture input (e.g. if the DJ is
-/// already capturing `CABLE Output` in Step 1).
+/// already capturing `CABLE Output` or `BlackHole 2ch` in Step 1).
 pub fn detect_preferred_virtual_cable_safe<'a>(
     outputs: &'a [AudioOutputDevice],
     active_input: Option<CaptureEndpointRef<'_>>,
@@ -156,23 +167,28 @@ pub fn detect_preferred_virtual_cable_safe<'a>(
     let is_safe = |d: &AudioOutputDevice| {
         !is_audio_feedback_conflict(active_input, active_input_id, &d.id, outputs)
     };
-    if let Some(vb) = outputs
-        .iter()
-        .find(|d| classify_broadcast_output(&d.name) == BroadcastDeviceKind::VbCable && is_safe(d))
-    {
-        return Some(vb);
+    let order = if cfg!(target_os = "macos") {
+        [
+            BroadcastDeviceKind::BlackHole,
+            BroadcastDeviceKind::VbCable,
+            BroadcastDeviceKind::VoiceMeeter,
+        ]
+    } else {
+        [
+            BroadcastDeviceKind::VbCable,
+            BroadcastDeviceKind::VoiceMeeter,
+            BroadcastDeviceKind::BlackHole,
+        ]
+    };
+    for wanted in order {
+        if let Some(dev) = outputs
+            .iter()
+            .find(|d| classify_broadcast_output(&d.name) == wanted && is_safe(d))
+        {
+            return Some(dev);
+        }
     }
-    if let Some(vm) = outputs
-        .iter()
-        .find(|d| {
-            classify_broadcast_output(&d.name) == BroadcastDeviceKind::VoiceMeeter && is_safe(d)
-        })
-    {
-        return Some(vm);
-    }
-    outputs
-        .iter()
-        .find(|d| classify_broadcast_output(&d.name) == BroadcastDeviceKind::BlackHole && is_safe(d))
+    None
 }
 
 /// Resolve `"default"` to the active default OS output device's concrete ID when present.
@@ -457,10 +473,26 @@ mod tests {
             "{0.0.0.3}",
             &outputs
         ));
-        // Auto-detect MUST skip VB-Cable if DJ is already capturing CABLE Output, falling back to VoiceMeeter!
+        // Auto-detect MUST skip VB-Cable if DJ is already capturing CABLE Output:
+        // macOS prioritizes BlackHole next; Windows/Linux prioritize VoiceMeeter next.
         let safe_auto = detect_preferred_virtual_cable_safe(&outputs, Some(vb_in), vb_in.id)
-            .expect("should fall back to non-conflicting VoiceMeeter");
-        assert_eq!(safe_auto.id, "{0.0.0.4}");
+            .expect("should fall back to non-conflicting virtual cable");
+        let expected_after_vb = if cfg!(target_os = "macos") {
+            "BlackHole2ch_UID"
+        } else {
+            "{0.0.0.4}"
+        };
+        assert_eq!(safe_auto.id, expected_after_vb);
+
+        // And when capturing BlackHole 2ch directly, auto-detect MUST skip BlackHole and pick VB-Cable!
+        let bh_in = CaptureEndpointRef {
+            id: "BlackHole2ch_UID",
+            name: "BlackHole 2ch",
+            is_b2b_master: false,
+        };
+        let safe_after_bh = detect_preferred_virtual_cable_safe(&outputs, Some(bh_in), bh_in.id)
+            .expect("should fall back from conflicting BlackHole to VB-Cable");
+        assert_eq!(safe_after_bh.id, "{0.0.0.3}");
 
         // 3. Paired VoiceMeeter Output <-> VoiceMeeter Input -> CONFLICT!
         let vm_in = CaptureEndpointRef {

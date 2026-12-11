@@ -50,7 +50,7 @@ jobs:
             apps/desktop/src-tauri/tauri.conf.json \
             apps/desktop/src-tauri/tauri.windows.conf.json \
             apps/desktop/src-tauri/capabilities/default.json
-          bash -n drivers/macos/scripts/*.sh scripts/verify_all.sh
+          bash -n drivers/macos/scripts/*.sh scripts/verify_all.sh scripts/bundle_macos_frameworks.sh
 
       - name: Build & test core Rust workspace
         run: cargo test --workspace
