@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import React, { useEffect, useState } from "react";
-import type { EngineSnapshotDto, MonitorConfigPatch } from "../types/engine";
+import type {
+  DeviceDto,
+  EngineSnapshotDto,
+  MonitorConfigPatch,
+  TalkbackConfigPatch,
+} from "../types/engine";
 import { BoothMonitorCard } from "./BoothMonitorCard";
+import { BoothTalkbackCard } from "./BoothTalkbackCard";
 import { StereoMeterBar } from "./StereoMeterBar";
 
 interface Props {
   snapshot: EngineSnapshotDto;
   platform: string;
+  inputDevices: DeviceDto[];
+  selectedDjInputId: string;
   monitorOutputLabel: string;
   onSetChannel: (
     idx: number,
@@ -18,6 +26,9 @@ interface Props {
     limiterEnabled?: boolean;
   }) => void;
   onSetMonitorConfig: (patch: MonitorConfigPatch) => void;
+  onSelectMicDevice: (micId: string) => void;
+  onSetTalkbackConfig: (patch: TalkbackConfigPatch) => void;
+  onPanicMuteTalkback: () => void;
   onClearClips: () => void;
   onStartRecording: (format: string) => void;
   onStopRecording: () => void;
@@ -29,10 +40,15 @@ interface Props {
 export const MasterMixerPanel: React.FC<Props> = ({
   snapshot,
   platform,
+  inputDevices,
+  selectedDjInputId,
   monitorOutputLabel,
   onSetChannel,
   onSetMaster,
   onSetMonitorConfig,
+  onSelectMicDevice,
+  onSetTalkbackConfig,
+  onPanicMuteTalkback,
   onClearClips,
   onStartRecording,
   onStopRecording,
@@ -50,17 +66,18 @@ export const MasterMixerPanel: React.FC<Props> = ({
 
   const recSeconds = (snapshot.recording_frames / 48000).toFixed(1);
   const isMac = platform === "macos";
+  const cableHint = isMac ? "BlackHole 2ch" : "VB-Cable ('CABLE Input')";
   const usingPlaybackBroadcast = snapshot.broadcast_output_kind !== "none";
 
   const activeDestinationLabel = usingPlaybackBroadcast
     ? snapshot.broadcast_output_name
-    : isMac
-      ? "B2B Master (Core Audio HAL)"
+    : snapshot.b2b_master_installed
+      ? "B2B Master"
       : "Off (OBS App Capture / 3-Track Recording)";
 
   const obsSourceLabel = usingPlaybackBroadcast
     ? snapshot.broadcast_obs_source_hint
-    : isMac
+    : snapshot.b2b_master_installed
       ? "B2B Master"
       : "B2B Connect (Application Audio Capture)";
 
@@ -68,11 +85,7 @@ export const MasterMixerPanel: React.FC<Props> = ({
     ? "pill rec"
     : snapshot.livestream_audio_active
       ? "pill ok"
-      : snapshot.livestream_device_ready
-        ? "pill"
-        : (platform === "" || platform === "windows") && !usingPlaybackBroadcast
-          ? "pill"
-          : "pill warn";
+      : "pill";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -155,7 +168,7 @@ export const MasterMixerPanel: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Master Bus -> Master Broadcast Output / B2B Master */}
+        {/* Master Bus -> OBS / Stream Output */}
         <div className="mixer-strip master">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <strong>B2B MASTER BUS</strong>
@@ -219,10 +232,20 @@ export const MasterMixerPanel: React.FC<Props> = ({
         onChangeOutput={onChangeMonitorOutput}
       />
 
-      {/* Master Broadcast Output + Explicit 3-Track Recording Controls */}
+      {/* Dedicated DJ Booth Talkback & Toggleable On-Air Mic Card */}
+      <BoothTalkbackCard
+        snapshot={snapshot}
+        inputDevices={inputDevices}
+        selectedDjInputId={selectedDjInputId}
+        onSelectMicDevice={onSelectMicDevice}
+        onSetTalkbackConfig={onSetTalkbackConfig}
+        onPanicMute={onPanicMuteTalkback}
+      />
+
+      {/* OBS & Stream Output + Explicit 3-Track Recording Controls */}
       <div className="grid-2">
         <div className="card">
-          <h2>Master Broadcast Output (OBS / Stream)</h2>
+          <h2>OBS &amp; Stream Output</h2>
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div className={broadcastPillClass}>{snapshot.livestream_label}</div>
             <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
@@ -236,21 +259,20 @@ export const MasterMixerPanel: React.FC<Props> = ({
             {snapshot.broadcast_feedback_blocked && (
               <div className="error-banner" style={{ fontSize: 12 }}>
                 Broadcast output paused to block a loopback feedback loop (same device as DJ capture
-                input). Pick VB-Cable or a separate output in Step 5.
+                input). Pick {cableHint} or a separate output in Step 5.
               </div>
             )}
 
             {!snapshot.broadcast_feedback_blocked && snapshot.broadcast_same_as_monitor && (
               <div className="warn-banner" style={{ fontSize: 12 }}>
-                Broadcast Output and Local Booth Monitor are set to the same playback device. Pick
-                VB-Cable (<code>CABLE Input</code>) or a separate output to avoid double headphone
-                volume.
+                Broadcast Output and Local Booth Monitor are set to the same playback device. Pick{" "}
+                {cableHint} or a separate output to avoid double headphone volume.
               </div>
             )}
 
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
               <button type="button" className="btn" onClick={onChangeBroadcastOutput}>
-                Change Broadcast Output...
+                Change OBS Output...
               </button>
               <button
                 type="button"

@@ -19,6 +19,14 @@ pub struct DesktopPreferences {
     pub selected_output_id: String,
     /// Dedicated Master Broadcast Output device ID (`"auto"`, `"none"`, or an OS output ID).
     pub selected_broadcast_output_id: String,
+    /// Optional separate DJ Booth Talkback microphone input ID (`"none"` by default).
+    pub selected_mic_id: String,
+    /// Open-mic noise gate preset (`"quiet_room"`, `"booth"`, `"loud_club"`).
+    pub talkback_gate_preset: String,
+    /// Smooth -6 dB broadcast music auto-ducking while an On-Air mic speaks.
+    pub talkback_ducking_enabled: bool,
+    pub talkback_mic_gain_db: f32,
+    pub talkback_partner_gain_db: f32,
     /// Local booth monitor source mode: `"partner_only"`, `"master_mix"`, or `"custom_mix"`.
     pub monitor_mode: String,
     pub monitor_remote_gain_db: f32,
@@ -43,11 +51,16 @@ impl Default for DesktopPreferences {
             preferred_dj_app: "djay_pro".to_string(),
             selected_input_id: "default".to_string(),
             selected_output_id: "default".to_string(),
-            selected_broadcast_output_id: if cfg!(target_os = "windows") {
+            selected_broadcast_output_id: if cfg!(any(target_os = "windows", target_os = "macos")) {
                 "auto".to_string()
             } else {
                 "none".to_string()
             },
+            selected_mic_id: "none".to_string(),
+            talkback_gate_preset: "booth".to_string(),
+            talkback_ducking_enabled: true,
+            talkback_mic_gain_db: 0.0,
+            talkback_partner_gain_db: 0.0,
             monitor_mode: "partner_only".to_string(),
             monitor_remote_gain_db: 0.0,
             monitor_local_gain_db: 0.0,

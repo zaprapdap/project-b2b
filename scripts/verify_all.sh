@@ -16,7 +16,7 @@ jq empty \
   apps/desktop/src-tauri/capabilities/default.json
 
 echo "==> 2. Validating shell scripts..."
-bash -n drivers/macos/scripts/*.sh scripts/verify_all.sh
+bash -n drivers/macos/scripts/*.sh scripts/verify_all.sh scripts/bundle_macos_frameworks.sh
 
 echo "==> 3. Running complete Rust workspace test suite (audio, Opus, DTLS-SRTP, ICE/TURN, mixer, WAV/FLAC, C11 ABI, sync, e2e)..."
 cargo test --workspace

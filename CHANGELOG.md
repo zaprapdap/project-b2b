@@ -2,6 +2,16 @@
 
 All notable changes to **B2B Connect** are documented in this file.
 
+## [0.4.0] — 2026-12-11
+
+### macOS Easy-Install Parity, DJ Booth Talkback & On-Air Mic, and Clean UI Copy
+- **Self-Contained macOS `.dmg` Installers (Apple Silicon & Intel — Zero Homebrew, Zero Custom Driver Setup):** Added `scripts/bundle_macos_frameworks.sh` to bundle OpenSSL 3, `libopus`, `libFLAC`, `libogg`, and transitive dylibs inside `B2B Connect.app/Contents/Frameworks/`, rewrite Mach-O `@loader_path` / `@executable_path` load paths via `install_name_tool`, preserve `entitlements.plist` on inside-out ad-hoc `codesign`, and fail CI if any `/opt/homebrew` or `/usr/local` linkage remains. Upgraded `crates/audio-codec` (`libopus`) and `crates/recording-engine` (`libFLAC`) to load bundled dylibs directly from `<exe>/../Frameworks/`. Updated `.github/workflows/release.yml` to build drag-and-drop `.dmg`s with an `/Applications` symlink for **both Apple Silicon (`aarch64`) and Intel (`x86_64`)** and retired the separate `B2BMaster-driver-macos-universal.tar.gz` release attachment (retaining `drivers/macos/` in the repo and CI as archived power-user code).
+- **DJ Booth Talkback & Toggleable On-Air Broadcast Mic (`protocols/audio-protocol`, `crates/audio-engine`, `crates/audio-codec`, `crates/network-engine`, `crates/audio-playback`, `apps/b2b-node`, `apps/desktop`):**
+  - Added a dedicated mono 48 kHz Opus VoIP talkback channel (`PT=112`, distinct `voice_ssrc`, RTP Marker = `on_air`, 36 kbps + FEC + DTX) multiplexed over the existing encrypted DTLS-SRTP tunnel via RFC 3711 §3.2.1 per-SSRC replay/ROC tracking—leaving the stereo 48 kHz DJ music stream (`PT=111`) and music RTCP telemetry 100% untouched.
+  - Added `VoiceConditioner` (smart mono fold for single-channel XLR interfaces, 80 Hz high-pass filter, 3-preset RMS noise gate, silent soundcheck metering while muted, click-free 5 ms ramps, `-1 dBFS` ceiling), smooth `-6 dB` `MusicAutoDucker` when speaking On-Air, talkspurt-aware `TalkbackJitterQueue` (eliminating PTT-pause jitter spikes/PLC buzz), and clean single-mix partner voice routing across all 3 Booth Monitor modes (zero self-echo and zero voice doubling).
+  - Always boots and reconnects safely **Muted** & **Booth Intercom (Private)**—never leaking booth chatter to OBS or recordings. Includes tactile **Hold to Talk** pad + focus-safe `` ` `` (Backquote) push-to-talk hotkey with blur auto-release, **Open Mic** + noise gate presets, Host safety gate (**Partner Mic: Booth Only** default vs **Allow Partner On-Air**), persistent red Top Bar **`● ON AIR (Click to Mute)`** 1-click panic mute pill, USB mic unplug auto-mute, same-device DJ/mic collision protection, and pure music stems on Tracks 1 & 2 (with On-Air voice captured only on Track 3 Master).
+- **Clean, DJ-Friendly OBS Setup Copy Across Windows & macOS (`apps/desktop`):** Removed all OS/security/driver jargon across the Audio Setup Wizard, Master Mixer, Settings, and backend diagnostics—unifying Windows (**VB-Cable**) and macOS (**BlackHole 2ch**) around one clean **OBS & Stream Output** flow with a direct official download link, 1-click **Refresh & Auto-Detect**, and OBS **Application Audio Capture** guidance.
+
 ## [0.3.0] — 2026-12-10
 
 ### Zero-Driver Windows Master Broadcast Output & 3-Mode Local Booth Monitoring

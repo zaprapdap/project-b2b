@@ -19,7 +19,9 @@ use crate::stun_ice::{
     ATTR_USERNAME, ATTR_USE_CANDIDATE, STUN_BINDING_REQUEST, STUN_BINDING_RESPONSE,
 };
 use crate::turn::TurnAllocation;
-use b2b_audio_protocol::AudioQualityProfile;
+use b2b_audio_protocol::{
+    AudioQualityProfile, OPUS_RTP_PAYLOAD_TYPE, OPUS_VOICE_RTP_PAYLOAD_TYPE,
+};
 use std::collections::VecDeque;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
@@ -133,6 +135,16 @@ pub enum TransportEvent {
         seq: u16,
         rtp_timestamp: u32,
         ssrc: u32,
+        payload: Vec<u8>,
+        arrival_us: u64,
+    },
+    /// Separate mono 48 kHz Opus VoIP booth talkback / on-air mic stream (`PT=112`).
+    /// `on_air` reflects the RTP Marker bit (true = DJ toggled `ON AIR -> Broadcast`).
+    TalkbackMedia {
+        seq: u16,
+        rtp_timestamp: u32,
+        ssrc: u32,
+        on_air: bool,
         payload: Vec<u8>,
         arrival_us: u64,
     },
@@ -271,6 +283,7 @@ pub struct PeerTransport {
     local_ufrag: String,
     local_pwd: String,
     local_ssrc: u32,
+    voice_ssrc: u32,
     tie_breaker: u64,
     is_offerer: bool,
     profile: AudioQualityProfile,
@@ -295,6 +308,8 @@ pub struct PeerTransport {
     tx_seq: u16,
     tx_rtp_ts: u32,
     tx_octets: u32,
+    voice_tx_seq: u16,
+    voice_tx_rtp_ts: u32,
     rx_highest_seq: Option<u32>,
     rx_base_seq: Option<u16>,
     rx_packets: u64,
@@ -349,6 +364,9 @@ impl PeerTransport {
         let mut ssrc_b = [0u8; 4];
         random_bytes(&mut ssrc_b).map_err(|e| TransportError(e.to_string()))?;
         let local_ssrc = u32::from_be_bytes(ssrc_b);
+        // Guaranteed distinct SSRC for PT=112 mono talkback voice so RFC 3711 replay/ROC
+        // windows stay completely isolated from PT=111 DJ music!
+        let voice_ssrc = local_ssrc ^ 0xA55A_5AA5;
         let mut tb_b = [0u8; 8];
         random_bytes(&mut tb_b).map_err(|e| TransportError(e.to_string()))?;
         let tie_breaker = u64::from_be_bytes(tb_b);
@@ -361,6 +379,7 @@ impl PeerTransport {
             local_ufrag,
             local_pwd,
             local_ssrc,
+            voice_ssrc,
             tie_breaker,
             is_offerer,
             profile,
@@ -381,6 +400,8 @@ impl PeerTransport {
             tx_seq: 1,
             tx_rtp_ts: 0,
             tx_octets: 0,
+            voice_tx_seq: 1,
+            voice_tx_rtp_ts: 0,
             rx_highest_seq: None,
             rx_base_seq: None,
             rx_packets: 0,
@@ -695,6 +716,67 @@ impl PeerTransport {
             self.send_wire_via(remote, &payload_copy, via_turn)?;
         }
         self.metrics.packets_sent += 1;
+        self.metrics.bytes_sent += wire_len as u64;
+        Ok(())
+    }
+
+    /// Encrypt and transmit one mono 48 kHz Opus VoIP talkback frame (`PT=112`) on its own
+    /// independent SSRC over the existing DTLS-SRTP tunnel.
+    ///
+    /// The RTP Marker bit carries `on_air` (`false` = Private Booth Intercom, `true` = ON AIR).
+    /// Intentionally isolated from `PT=111` music RTCP packet/octet counters so intermittent
+    /// speech / Push-to-Talk pauses never trigger false music packet-loss or ABR step-downs.
+    pub fn send_talkback_frame(
+        &mut self,
+        opus_payload: &[u8],
+        samples_per_channel: u32,
+        on_air: bool,
+    ) -> Result<(), TransportError> {
+        if self.state != TransportState::Connected || !self.dtls_verified {
+            return Err(TransportError("transport not connected".into()));
+        }
+        let remote = self
+            .selected_remote_addr
+            .ok_or_else(|| TransportError("no nominated remote address".into()))?;
+
+        self.rtp_tx_scratch.clear();
+        self.rtp_tx_scratch.push(0x80); // V=2
+        let pt_byte = (if on_air { 0x80 } else { 0x00 }) | (OPUS_VOICE_RTP_PAYLOAD_TYPE & 0x7F);
+        self.rtp_tx_scratch.push(pt_byte);
+        self.rtp_tx_scratch
+            .extend_from_slice(&self.voice_tx_seq.to_be_bytes());
+        self.rtp_tx_scratch
+            .extend_from_slice(&self.voice_tx_rtp_ts.to_be_bytes());
+        self.rtp_tx_scratch
+            .extend_from_slice(&self.voice_ssrc.to_be_bytes());
+        self.rtp_tx_scratch.extend_from_slice(opus_payload);
+
+        self.voice_tx_seq = self.voice_tx_seq.wrapping_add(1);
+        self.voice_tx_rtp_ts = self.voice_tx_rtp_ts.wrapping_add(samples_per_channel);
+
+        let srtp = self
+            .srtp_tx
+            .as_mut()
+            .ok_or_else(|| TransportError("SRTP context not initialized".into()))?;
+        srtp.protect_rtp_into(&self.rtp_tx_scratch, &mut self.srtp_tx_scratch)
+            .map_err(|e| TransportError(e.to_string()))?;
+
+        let wire_len = self.srtp_tx_scratch.len();
+        let via_turn = self.via_turn;
+        if !via_turn && self.impairment.delay_ms == 0 {
+            self.tx_raw_counter += 1;
+            let dropped = self.impairment.blackhole
+                || (self.impairment.drop_every_n > 0
+                    && (self.tx_raw_counter % self.impairment.drop_every_n) == 0);
+            if !dropped {
+                self.socket
+                    .send_to(&self.srtp_tx_scratch, remote)
+                    .map_err(|e| TransportError(format!("UDP send_to failed: {}", e)))?;
+            }
+        } else {
+            let payload_copy = self.srtp_tx_scratch.clone();
+            self.send_wire_via(remote, &payload_copy, via_turn)?;
+        }
         self.metrics.bytes_sent += wire_len as u64;
         Ok(())
     }
@@ -1231,11 +1313,30 @@ impl PeerTransport {
         self.last_rx_packet_at = Instant::now();
 
         let arrival_us = self.started_at.elapsed().as_micros() as u64;
-        self.rx_packets += 1;
-        self.metrics.packets_received += 1;
         self.metrics.bytes_received += pkt.len() as u64;
 
-        // Track sequence span and RFC 3550 jitter
+        // PT=112: Independent mono DJ Booth Talkback / On-Air Mic stream.
+        // Kept completely separate from PT=111 music RTCP sequence/loss/jitter counters so
+        // Push-to-Talk pauses and DTX silence never trigger false music loss or ABR step-downs!
+        if rtp.payload_type == OPUS_VOICE_RTP_PAYLOAD_TYPE {
+            self.events.push_back(TransportEvent::TalkbackMedia {
+                seq: rtp.seq,
+                rtp_timestamp: rtp.timestamp,
+                ssrc: rtp.ssrc,
+                on_air: rtp.marker,
+                payload: rtp.payload,
+                arrival_us,
+            });
+            return Ok(());
+        }
+        if rtp.payload_type != OPUS_RTP_PAYLOAD_TYPE {
+            return Ok(());
+        }
+
+        self.rx_packets += 1;
+        self.metrics.packets_received += 1;
+
+        // Track sequence span and RFC 3550 jitter for PT=111 music stream
         if self.rx_base_seq.is_none() {
             self.rx_base_seq = Some(rtp.seq);
             self.rx_highest_seq = Some(rtp.seq as u32);
@@ -1584,5 +1685,87 @@ mod tests {
             .iter()
             .any(|c| c.typ == CandidateType::Srflx && c.addr == expected_srflx));
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn two_peers_exchange_simultaneous_music_and_talkback_without_skewing_music_metrics() {
+        let mut dj1 = PeerTransport::new(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            AudioQualityProfile::Performance,
+        )
+        .unwrap();
+        let mut dj2 = PeerTransport::new(
+            "127.0.0.1:0".parse().unwrap(),
+            false,
+            AudioQualityProfile::Performance,
+        )
+        .unwrap();
+
+        let sdp1 = dj1.create_local_sdp();
+        let sdp2 = dj2.create_local_sdp();
+        dj1.set_remote_sdp(sdp2).unwrap();
+        dj2.set_remote_sdp(sdp1).unwrap();
+
+        for _ in 0..100 {
+            dj1.poll().unwrap();
+            dj2.poll().unwrap();
+            if dj1.state() == TransportState::Connected && dj2.state() == TransportState::Connected
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(dj1.state(), TransportState::Connected);
+        assert_eq!(dj2.state(), TransportState::Connected);
+
+        // Send 3 music packets + 1 private intercom voice packet + 1 ON AIR voice packet
+        for i in 0..3 {
+            dj1.send_opus_frame(format!("music-{}", i).as_bytes(), 960)
+                .unwrap();
+        }
+        dj1.send_talkback_frame(b"intercom-private", 960, false)
+            .unwrap();
+        dj1.send_talkback_frame(b"broadcast-on-air", 960, true)
+            .unwrap();
+
+        let mut music_count = 0usize;
+        let mut got_private = false;
+        let mut got_on_air = false;
+
+        for _ in 0..40 {
+            dj1.poll().unwrap();
+            dj2.poll().unwrap();
+            while let Some(ev) = dj2.next_event() {
+                match ev {
+                    TransportEvent::OpusMedia { .. } => music_count += 1,
+                    TransportEvent::TalkbackMedia {
+                        on_air: false,
+                        payload,
+                        ..
+                    } if payload == b"intercom-private" => got_private = true,
+                    TransportEvent::TalkbackMedia {
+                        on_air: true,
+                        payload,
+                        ..
+                    } if payload == b"broadcast-on-air" => got_on_air = true,
+                    _ => {}
+                }
+            }
+            if music_count == 3 && got_private && got_on_air {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(music_count, 3, "Expected all 3 music packets");
+        assert!(got_private, "Expected Private Booth Intercom (on_air=false)");
+        assert!(got_on_air, "Expected ON AIR Broadcast voice (on_air=true)");
+        assert_eq!(
+            dj2.metrics().packets_received,
+            3,
+            "Talkback PT=112 frames must NOT skew PT=111 music packet counters"
+        );
+        assert_eq!(dj2.metrics().packets_lost_cumulative, 0);
     }
 }

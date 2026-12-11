@@ -16,8 +16,15 @@ pub const FRAME_SAMPLES_20MS: usize = 960;
 /// Samples per channel for a 10 ms frame at 48 kHz (480 frames).
 pub const FRAME_SAMPLES_10MS: usize = 480;
 
-/// Standard WebRTC dynamic RTP payload type assigned to Opus 48 kHz stereo.
+/// Standard WebRTC dynamic RTP payload type assigned to Opus 48 kHz stereo DJ music.
 pub const OPUS_RTP_PAYLOAD_TYPE: u8 = 111;
+
+/// Dynamic RTP payload type assigned to the independent mono 48 kHz DJ Booth Talkback / Mic stream.
+/// Carried on a distinct SSRC so talkback bursts & DTX silence never skew music RTCP telemetry.
+pub const OPUS_VOICE_RTP_PAYLOAD_TYPE: u8 = 112;
+
+/// Mono samples for a 20 ms voice frame at 48 kHz (960 samples).
+pub const VOICE_FRAME_SAMPLES_20MS: usize = 960;
 
 /// Threshold in dBFS below which an audio stream is considered silent.
 pub const SILENCE_THRESHOLD_DBFS: f32 = -60.0;

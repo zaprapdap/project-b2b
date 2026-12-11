@@ -81,61 +81,17 @@ impl SessionKeys {
     }
 }
 
-/// RFC 3711 SRTP/SRTCP directional context with 64-packet sliding replay window.
-pub struct SrtpContext {
-    rtp_keys: SessionKeys,
-    rtcp_keys: SessionKeys,
+const MAX_TRACKED_SSRCS: usize = 8;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SsrcReplayState {
     roc: u32,
     s_l: u16,
     initialized: bool,
     replay_mask: u64,
-    srtcp_tx_index: u32,
-    srtcp_rx_max: u32,
-    srtcp_replay_mask: u64,
-    srtcp_rx_init: bool,
-    auth_scratch: Vec<u8>,
 }
 
-impl SrtpContext {
-    pub fn new(master_key: &[u8; 16], master_salt: &[u8; 14]) -> Result<Self, CryptoError> {
-        Ok(Self {
-            rtp_keys: SessionKeys::derive(master_key, master_salt, false)?,
-            rtcp_keys: SessionKeys::derive(master_key, master_salt, true)?,
-            roc: 0,
-            s_l: 0,
-            initialized: false,
-            replay_mask: 0,
-            srtcp_tx_index: 0,
-            srtcp_rx_max: 0,
-            srtcp_replay_mask: 0,
-            srtcp_rx_init: false,
-            auth_scratch: Vec::with_capacity(1600),
-        })
-    }
-
-    fn rtp_header_len(pkt: &[u8]) -> Result<usize, CryptoError> {
-        if pkt.len() < 12 {
-            return Err(CryptoError("RTP packet shorter than 12 bytes".into()));
-        }
-        let csrc_count = (pkt[0] & 0x0F) as usize;
-        let has_ext = (pkt[0] & 0x10) != 0;
-        let mut offset = 12 + csrc_count * 4;
-        if offset > pkt.len() {
-            return Err(CryptoError("RTP CSRC list truncated".into()));
-        }
-        if has_ext {
-            if offset + 4 > pkt.len() {
-                return Err(CryptoError("RTP header extension truncated".into()));
-            }
-            let ext_words = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]) as usize;
-            offset += 4 + ext_words * 4;
-            if offset > pkt.len() {
-                return Err(CryptoError("RTP extension payload truncated".into()));
-            }
-        }
-        Ok(offset)
-    }
-
+impl SsrcReplayState {
     /// Estimate RFC 3711 §3.3.1 packet index and ROC for `seq`.
     /// Rejects underflow when `roc == 0` instead of wrapping to `u32::MAX`.
     fn estimate_index(&self, seq: u16) -> Result<(u32, u64), CryptoError> {
@@ -162,6 +118,78 @@ impl SrtpContext {
         };
         Ok((v, ((v as u64) << 16) | (seq as u64)))
     }
+}
+
+/// RFC 3711 SRTP/SRTCP directional context with per-SSRC 64-packet sliding replay windows.
+pub struct SrtpContext {
+    rtp_keys: SessionKeys,
+    rtcp_keys: SessionKeys,
+    ssrc_states: Vec<(u32, SsrcReplayState)>,
+    srtcp_tx_index: u32,
+    srtcp_rx_max: u32,
+    srtcp_replay_mask: u64,
+    srtcp_rx_init: bool,
+    auth_scratch: Vec<u8>,
+}
+
+impl SrtpContext {
+    pub fn new(master_key: &[u8; 16], master_salt: &[u8; 14]) -> Result<Self, CryptoError> {
+        Ok(Self {
+            rtp_keys: SessionKeys::derive(master_key, master_salt, false)?,
+            rtcp_keys: SessionKeys::derive(master_key, master_salt, true)?,
+            ssrc_states: Vec::with_capacity(4),
+            srtcp_tx_index: 0,
+            srtcp_rx_max: 0,
+            srtcp_replay_mask: 0,
+            srtcp_rx_init: false,
+            auth_scratch: Vec::with_capacity(1600),
+        })
+    }
+
+    fn lookup_ssrc(&self, ssrc: u32) -> SsrcReplayState {
+        self.ssrc_states
+            .iter()
+            .find(|(id, _)| *id == ssrc)
+            .map(|(_, st)| *st)
+            .unwrap_or_default()
+    }
+
+    fn save_ssrc(&mut self, ssrc: u32, state: SsrcReplayState) -> Result<(), CryptoError> {
+        if let Some((_, slot)) = self.ssrc_states.iter_mut().find(|(id, _)| *id == ssrc) {
+            *slot = state;
+            return Ok(());
+        }
+        if self.ssrc_states.len() >= MAX_TRACKED_SSRCS {
+            return Err(CryptoError(
+                "SRTP tracked SSRC table limit reached".into(),
+            ));
+        }
+        self.ssrc_states.push((ssrc, state));
+        Ok(())
+    }
+
+    fn rtp_header_len(pkt: &[u8]) -> Result<usize, CryptoError> {
+        if pkt.len() < 12 {
+            return Err(CryptoError("RTP packet shorter than 12 bytes".into()));
+        }
+        let csrc_count = (pkt[0] & 0x0F) as usize;
+        let has_ext = (pkt[0] & 0x10) != 0;
+        let mut offset = 12 + csrc_count * 4;
+        if offset > pkt.len() {
+            return Err(CryptoError("RTP CSRC list truncated".into()));
+        }
+        if has_ext {
+            if offset + 4 > pkt.len() {
+                return Err(CryptoError("RTP header extension truncated".into()));
+            }
+            let ext_words = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]) as usize;
+            offset += 4 + ext_words * 4;
+            if offset > pkt.len() {
+                return Err(CryptoError("RTP extension payload truncated".into()));
+            }
+        }
+        Ok(offset)
+    }
 
     /// Zero-allocation hot-path RTP encryption & authentication into `out`.
     pub fn protect_rtp_into(
@@ -178,7 +206,8 @@ impl SrtpContext {
             rtp_packet[11],
         ]);
 
-        let (roc, index) = self.estimate_index(seq)?;
+        let mut st = self.lookup_ssrc(ssrc);
+        let (roc, index) = st.estimate_index(seq)?;
         let iv = self.rtp_keys.build_iv(ssrc, index);
 
         out.clear();
@@ -196,14 +225,15 @@ impl SrtpContext {
         let tag = hmac_sha1(&self.rtp_keys.auth_key, &self.auth_scratch)?;
         out.extend_from_slice(&tag[..SRTP_AUTH_TAG_LEN]);
 
-        if !self.initialized {
-            self.initialized = true;
-            self.s_l = seq;
-            self.roc = 0;
-        } else if (roc > self.roc) || (roc == self.roc && seq > self.s_l) {
-            self.roc = roc;
-            self.s_l = seq;
+        if !st.initialized {
+            st.initialized = true;
+            st.s_l = seq;
+            st.roc = 0;
+        } else if (roc > st.roc) || (roc == st.roc && seq > st.s_l) {
+            st.roc = roc;
+            st.s_l = seq;
         }
+        self.save_ssrc(ssrc, st)?;
         Ok(())
     }
 
@@ -230,14 +260,15 @@ impl SrtpContext {
 
         let seq = u16::from_be_bytes([body[2], body[3]]);
         let ssrc = u32::from_be_bytes([body[8], body[9], body[10], body[11]]);
-        let (est_roc, index) = self.estimate_index(seq)?;
+        let mut st = self.lookup_ssrc(ssrc);
+        let (est_roc, index) = st.estimate_index(seq)?;
 
-        // Replay check BEFORE decrypting (and state mutation only after HMAC verification)
-        if self.initialized {
-            let max_idx = ((self.roc as u64) << 16) | (self.s_l as u64);
+        // Replay check BEFORE decrypting (and SSRC state mutation strictly after HMAC verification)
+        if st.initialized {
+            let max_idx = ((st.roc as u64) << 16) | (st.s_l as u64);
             if index <= max_idx {
                 let delta = max_idx - index;
-                if delta >= 64 || ((self.replay_mask >> delta) & 1) != 0 {
+                if delta >= 64 || ((st.replay_mask >> delta) & 1) != 0 {
                     return Err(CryptoError(
                         "SRTP replay or overly old packet rejected".into(),
                     ));
@@ -264,28 +295,29 @@ impl SrtpContext {
             .cipher
             .crypt_into(&iv, &body[hdr_len..], &mut out[hdr_len..body_len])?;
 
-        // Update replay window & ROC only after authentication and decryption succeed
-        if !self.initialized {
-            self.initialized = true;
-            self.roc = est_roc;
-            self.s_l = seq;
-            self.replay_mask = 1;
+        // Update per-SSRC replay window & ROC strictly after HMAC authentication succeeds
+        if !st.initialized {
+            st.initialized = true;
+            st.roc = est_roc;
+            st.s_l = seq;
+            st.replay_mask = 1;
         } else {
-            let max_idx = ((self.roc as u64) << 16) | (self.s_l as u64);
+            let max_idx = ((st.roc as u64) << 16) | (st.s_l as u64);
             if index > max_idx {
                 let shift = index - max_idx;
-                self.replay_mask = if shift >= 64 {
+                st.replay_mask = if shift >= 64 {
                     1
                 } else {
-                    (self.replay_mask << shift) | 1
+                    (st.replay_mask << shift) | 1
                 };
-                self.roc = est_roc;
-                self.s_l = seq;
+                st.roc = est_roc;
+                st.s_l = seq;
             } else {
                 let delta = max_idx - index;
-                self.replay_mask |= 1u64 << delta;
+                st.replay_mask |= 1u64 << delta;
             }
         }
+        self.save_ssrc(ssrc, st)?;
         Ok(())
     }
 
@@ -460,5 +492,94 @@ mod tests {
         let dec = rx.unprotect_rtcp(&enc).unwrap();
         assert_eq!(dec, rtcp);
         assert!(rx.unprotect_rtcp(&enc).is_err());
+    }
+
+    #[test]
+    fn srtp_tracks_independent_replay_windows_per_ssrc() {
+        let key = [0x77u8; 16];
+        let salt = [0x88u8; 14];
+        let mut tx = SrtpContext::new(&key, &salt).unwrap();
+        let mut rx = SrtpContext::new(&key, &salt).unwrap();
+
+        // Advance music SSRC (0x11112222) past sequence 500
+        for seq in 1u16..=500 {
+            let mut music = vec![
+                0x80,
+                111,
+                (seq >> 8) as u8,
+                (seq & 0xFF) as u8,
+                0,
+                0,
+                0x03,
+                0xC0,
+                0x11,
+                0x11,
+                0x22,
+                0x22,
+            ];
+            music.extend_from_slice(b"music-payload");
+            let enc = tx.protect_rtp(&music).unwrap();
+            let dec = rx.unprotect_rtp(&enc).unwrap();
+            assert_eq!(dec, music);
+        }
+
+        // Now start talkback voice SSRC (0xAAAA5555) at seq=1 — MUST succeed despite music seq=500!
+        let mut voice1 = vec![
+            0x80,
+            112,
+            0x00,
+            0x01,
+            0,
+            0,
+            0x03,
+            0xC0,
+            0xAA,
+            0xAA,
+            0x55,
+            0x55,
+        ];
+        voice1.extend_from_slice(b"talkback-voice-1");
+        let enc_v1 = tx.protect_rtp(&voice1).unwrap();
+        let dec_v1 = rx.unprotect_rtp(&enc_v1).unwrap();
+        assert_eq!(dec_v1, voice1);
+
+        // Replay of voice1 MUST still be rejected on voice SSRC
+        assert!(rx.unprotect_rtp(&enc_v1).is_err());
+
+        // Interleaved music seq=501 and voice seq=2 both decrypt cleanly
+        let mut music501 = vec![
+            0x80,
+            111,
+            (501u16 >> 8) as u8,
+            (501u16 & 0xFF) as u8,
+            0,
+            0,
+            0x07,
+            0x80,
+            0x11,
+            0x11,
+            0x22,
+            0x22,
+        ];
+        music501.extend_from_slice(b"music-501");
+        let mut voice2 = vec![
+            0x80,
+            0x80 | 112, // M=1 (on_air)
+            0x00,
+            0x02,
+            0,
+            0,
+            0x07,
+            0x80,
+            0xAA,
+            0xAA,
+            0x55,
+            0x55,
+        ];
+        voice2.extend_from_slice(b"talkback-on-air-2");
+        let enc_m501 = tx.protect_rtp(&music501).unwrap();
+        let enc_v2 = tx.protect_rtp(&voice2).unwrap();
+        assert_eq!(rx.unprotect_rtp(&enc_m501).unwrap(), music501);
+        assert_eq!(rx.unprotect_rtp(&enc_v2).unwrap(), voice2);
     }
 }

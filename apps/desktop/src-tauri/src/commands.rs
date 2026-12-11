@@ -8,12 +8,13 @@
 
 use crate::driver_installer::{
     inspect_driver_installer, launch_driver_installer as run_driver_installer,
-    open_vb_cable_website as open_vb_cable_url, DriverInstallerStatusDto,
+    open_virtual_cable_website as open_virtual_cable_url, DriverInstallerStatusDto,
 };
 use crate::preferences::DesktopPreferences;
 use crate::state::{
     DesktopEngineState, DeviceDto, DiagnosticDto, DjCompatDto, EngineSnapshotDto,
 };
+use b2b_audio_engine::{NoiseGatePreset, TalkbackMode};
 use b2b_audio_playback::MonitorSourceMode;
 use b2b_audio_protocol::AudioQualityProfile;
 use b2b_sync_protocol::{SyncMode, SyncRole};
@@ -85,23 +86,27 @@ pub async fn launch_driver_installer(
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return Err("B2B Master driver setup is already running.".into());
+        return Err("Virtual audio setup is already running.".into());
     }
 
     let st = Arc::clone(state.inner());
     let flag_guard = SetupFlagGuard(Arc::clone(&st.driver_setup_in_progress));
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = flag_guard;
-        let res = run_driver_installer(&action, &st.log);
-        #[cfg(not(target_os = "windows"))]
-        {
-            let installed = b2b_virtual_audio::is_b2b_master_device_installed();
-            st.b2b_master_installed.store(installed, Ordering::Relaxed);
-        }
-        res
+        run_driver_installer(&action, &st.log)
     })
     .await
     .map_err(|e| format!("driver installer worker failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn open_virtual_cable_website(
+    state: State<'_, Arc<DesktopEngineState>>,
+) -> Result<String, String> {
+    let log = state.log.clone();
+    tauri::async_runtime::spawn_blocking(move || open_virtual_cable_url(&log))
+        .await
+        .map_err(|e| format!("browser launcher worker failed: {}", e))?
 }
 
 #[tauri::command]
@@ -109,7 +114,7 @@ pub async fn open_vb_cable_website(
     state: State<'_, Arc<DesktopEngineState>>,
 ) -> Result<String, String> {
     let log = state.log.clone();
-    tauri::async_runtime::spawn_blocking(move || open_vb_cable_url(&log))
+    tauri::async_runtime::spawn_blocking(move || open_virtual_cable_url(&log))
         .await
         .map_err(|e| format!("browser launcher worker failed: {}", e))?
 }
@@ -121,6 +126,95 @@ pub fn set_audio_devices(
     output_id: String,
 ) -> Result<EngineSnapshotDto, String> {
     Ok(state.set_audio_devices(input_id, output_id))
+}
+
+#[tauri::command]
+pub fn set_mic_device(
+    state: State<'_, Arc<DesktopEngineState>>,
+    mic_id: String,
+) -> Result<EngineSnapshotDto, String> {
+    Ok(state.set_mic_device(mic_id))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn set_talkback_config(
+    state: State<'_, Arc<DesktopEngineState>>,
+    mode: Option<String>,
+    ptt_active: Option<bool>,
+    on_air: Option<bool>,
+    allow_partner_on_air: Option<bool>,
+    ducking_enabled: Option<bool>,
+    gate_preset: Option<String>,
+    mic_gain_db: Option<f32>,
+    partner_gain_db: Option<f32>,
+    partner_muted: Option<bool>,
+) -> Result<EngineSnapshotDto, String> {
+    if let Some(ref m) = mode {
+        let parsed =
+            TalkbackMode::from_str_name(m).ok_or_else(|| format!("unknown talkback mode '{}'", m))?;
+        state.talkback_ctrl.set_mode(parsed);
+    }
+    if let Some(ptt) = ptt_active {
+        state.talkback_ctrl.set_ptt_active(ptt);
+    }
+    if let Some(air) = on_air {
+        state.talkback_ctrl.set_on_air(air);
+    }
+    if let Some(allow) = allow_partner_on_air {
+        state.talkback_ctrl.set_allow_partner_on_air(allow);
+    }
+    if let Some(duck) = ducking_enabled {
+        state.talkback_ctrl.set_ducking_enabled(duck);
+    }
+    if let Some(ref gp) = gate_preset {
+        let parsed = NoiseGatePreset::from_str_name(gp)
+            .ok_or_else(|| format!("unknown noise gate preset '{}'", gp))?;
+        state.talkback_ctrl.set_gate_preset(parsed);
+    }
+    if let Some(g) = mic_gain_db {
+        state.talkback_ctrl.set_mic_gain_db(g);
+    }
+    if let Some(pg) = partner_gain_db {
+        state.talkback_ctrl.set_partner_voice_gain_db(pg);
+        state.monitor_ctrl.set_partner_voice_gain_db(pg);
+    }
+    if let Some(pm) = partner_muted {
+        state.talkback_ctrl.set_partner_voice_muted(pm);
+        state.monitor_ctrl.set_partner_voice_muted(pm);
+    }
+
+    // Persist ONLY safe non-live preferences (gate preset, ducking, gain trims).
+    // NEVER persist `mode=open_mic`, `on_air=true`, or `allow_partner_on_air=true`!
+    if ducking_enabled.is_some()
+        || gate_preset.is_some()
+        || mic_gain_db.is_some()
+        || partner_gain_db.is_some()
+    {
+        let saved_gate = state.talkback_ctrl.gate_preset().as_str().to_string();
+        let saved_duck = state.talkback_ctrl.is_ducking_enabled();
+        let saved_mic_g = state.talkback_ctrl.mic_gain_db();
+        let saved_part_g = state.talkback_ctrl.partner_voice_gain_db();
+        state.update_preferences_debounced(|p| {
+            p.talkback_gate_preset = saved_gate;
+            p.talkback_ducking_enabled = saved_duck;
+            p.talkback_mic_gain_db = saved_mic_g;
+            p.talkback_partner_gain_db = saved_part_g;
+        });
+    }
+
+    Ok(state.patch_cached_talkback_snapshot())
+}
+
+#[tauri::command]
+pub fn panic_mute_talkback(
+    state: State<'_, Arc<DesktopEngineState>>,
+) -> Result<EngineSnapshotDto, String> {
+    state.talkback_ctrl.panic_mute();
+    state
+        .log
+        .info("audio", "Booth Talkback panic-muted -> Muted & Booth Intercom");
+    Ok(state.patch_cached_talkback_snapshot())
 }
 
 #[tauri::command]

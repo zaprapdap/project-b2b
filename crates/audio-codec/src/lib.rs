@@ -15,7 +15,9 @@ use std::sync::OnceLock;
 
 // Verified official libopus C API constants from Xiph.org `opus_defines.h`.
 const OPUS_OK: c_int = 0;
+const OPUS_APPLICATION_VOIP: c_int = 2048;
 const OPUS_APPLICATION_AUDIO: c_int = 2049;
+const OPUS_SIGNAL_VOICE: c_int = 3001;
 const OPUS_SIGNAL_MUSIC: c_int = 3002;
 const OPUS_BANDWIDTH_FULLBAND: c_int = 1105;
 
@@ -106,27 +108,46 @@ static OPUS_LIB: OnceLock<Result<OpusLib, String>> = OnceLock::new();
 
 fn load_opus_lib() -> Result<&'static OpusLib, CodecError> {
     let res = OPUS_LIB.get_or_init(|| unsafe {
-        let candidates: &[&str] = if cfg!(target_os = "macos") {
-            &[
+        let mut candidates: Vec<String> = Vec::new();
+        if cfg!(target_os = "macos") {
+            // Prefer self-contained app-bundle dylibs (`B2B Connect.app/Contents/Frameworks/`)
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let fw = dir.join("..").join("Frameworks");
+                    candidates.push(fw.join("libopus.0.dylib").to_string_lossy().into_owned());
+                    candidates.push(fw.join("libopus.dylib").to_string_lossy().into_owned());
+                }
+            }
+            for c in [
+                "@executable_path/../Frameworks/libopus.0.dylib",
+                "@executable_path/../Frameworks/libopus.dylib",
                 "libopus.0.dylib",
                 "libopus.dylib",
                 "/opt/homebrew/lib/libopus.0.dylib",
                 "/usr/local/lib/libopus.0.dylib",
-            ]
+            ] {
+                candidates.push(c.to_string());
+            }
         } else if cfg!(target_os = "windows") {
-            &["opus.dll", "libopus-0.dll", "libopus.dll"]
+            for c in ["opus.dll", "libopus-0.dll", "libopus.dll"] {
+                candidates.push(c.to_string());
+            }
         } else {
-            &[
+            for c in [
                 "libopus.so.0",
                 "libopus.so",
                 "/usr/lib/x86_64-linux-gnu/libopus.so.0",
                 "/usr/lib/aarch64-linux-gnu/libopus.so.0",
-            ]
-        };
+            ] {
+                candidates.push(c.to_string());
+            }
+        }
 
         let mut handle: *mut c_void = ptr::null_mut();
-        for &cand in candidates {
-            let cname = CString::new(cand).unwrap();
+        for cand in &candidates {
+            let Ok(cname) = CString::new(cand.as_str()) else {
+                continue;
+            };
             #[cfg(unix)]
             {
                 handle = dlopen(cname.as_ptr(), RTLD_NOW);
@@ -497,6 +518,184 @@ impl Drop for OpusMusicDecoder {
     }
 }
 
+/// Dedicated 48 kHz Mono Opus VoIP Encoder for DJ Booth Talkback & On-Air Mic.
+///
+/// Runs completely independently of [`OpusMusicEncoder`] (36 kbps speech-tuned VoIP with
+/// in-band FEC and DTX enabled) so DJ music never touches voice processing.
+pub struct OpusVoiceEncoder {
+    lib: &'static OpusLib,
+    raw: *mut OpusEncoderRaw,
+}
+
+unsafe impl Send for OpusVoiceEncoder {}
+
+impl OpusVoiceEncoder {
+    pub fn new() -> Result<Self, CodecError> {
+        let lib = load_opus_lib()?;
+        let mut err: c_int = OPUS_OK;
+        let raw = unsafe {
+            (lib.encoder_create)(
+                INTERNAL_SAMPLE_RATE as i32,
+                1,
+                OPUS_APPLICATION_VOIP,
+                &mut err,
+            )
+        };
+        if raw.is_null() || err != OPUS_OK {
+            return Err(opus_err(lib, err));
+        }
+        let enc = Self { lib, raw };
+        unsafe {
+            let _ = (lib.encoder_ctl)(enc.raw, OPUS_SET_BITRATE_REQUEST, 36_000 as c_int);
+            let _ = (lib.encoder_ctl)(enc.raw, OPUS_SET_VBR_REQUEST, 1 as c_int);
+            let _ = (lib.encoder_ctl)(enc.raw, OPUS_SET_COMPLEXITY_REQUEST, 6 as c_int);
+            let _ = (lib.encoder_ctl)(enc.raw, OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_VOICE);
+            let _ = (lib.encoder_ctl)(enc.raw, OPUS_SET_INBAND_FEC_REQUEST, 1 as c_int);
+            let _ = (lib.encoder_ctl)(enc.raw, OPUS_SET_PACKET_LOSS_PERC_REQUEST, 5 as c_int);
+            let _ = (lib.encoder_ctl)(enc.raw, OPUS_SET_DTX_REQUEST, 1 as c_int);
+        }
+        Ok(enc)
+    }
+
+    /// Encode one 48 kHz mono voice frame (`pcm_mono.len() == 960` for 20 ms) into `out_packet`.
+    pub fn encode_f32(&mut self, pcm_mono: &[f32], out_packet: &mut [u8]) -> Result<usize, CodecError> {
+        if !matches!(pcm_mono.len(), 120 | 240 | 480 | 960 | 1920 | 2880) {
+            return Err(CodecError::InvalidBufferSize {
+                expected: 960,
+                actual: pcm_mono.len(),
+            });
+        }
+        if out_packet.is_empty() || out_packet.len() > i32::MAX as usize {
+            return Err(CodecError::OpusCode {
+                code: -1,
+                detail: "invalid Opus voice output buffer length".into(),
+            });
+        }
+        let n = unsafe {
+            (self.lib.encode_float)(
+                self.raw,
+                pcm_mono.as_ptr(),
+                pcm_mono.len() as c_int,
+                out_packet.as_mut_ptr(),
+                out_packet.len() as i32,
+            )
+        };
+        if n < 0 {
+            return Err(opus_err(self.lib, n));
+        }
+        Ok(n as usize)
+    }
+}
+
+impl Drop for OpusVoiceEncoder {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { (self.lib.encoder_destroy)(self.raw) };
+            self.raw = ptr::null_mut();
+        }
+    }
+}
+
+/// Dedicated 48 kHz Mono Opus Voice Decoder with FEC & PLC for DJ Booth Talkback.
+pub struct OpusVoiceDecoder {
+    lib: &'static OpusLib,
+    raw: *mut OpusDecoderRaw,
+}
+
+unsafe impl Send for OpusVoiceDecoder {}
+
+impl OpusVoiceDecoder {
+    pub fn new() -> Result<Self, CodecError> {
+        let lib = load_opus_lib()?;
+        let mut err: c_int = OPUS_OK;
+        let raw = unsafe { (lib.decoder_create)(INTERNAL_SAMPLE_RATE as i32, 1, &mut err) };
+        if raw.is_null() || err != OPUS_OK {
+            return Err(opus_err(lib, err));
+        }
+        Ok(Self { lib, raw })
+    }
+
+    pub fn decode_f32(
+        &mut self,
+        packet: &[u8],
+        out_mono: &mut [f32],
+        decode_fec: bool,
+    ) -> Result<usize, CodecError> {
+        if packet.is_empty()
+            || packet.len() > i32::MAX as usize
+            || out_mono.is_empty()
+            || out_mono.len() > c_int::MAX as usize
+        {
+            return Err(CodecError::OpusCode {
+                code: -1,
+                detail: "invalid Opus voice decode buffer length".into(),
+            });
+        }
+        let decoded = unsafe {
+            (self.lib.decode_float)(
+                self.raw,
+                packet.as_ptr(),
+                packet.len() as i32,
+                out_mono.as_mut_ptr(),
+                out_mono.len() as c_int,
+                if decode_fec { 1 } else { 0 },
+            )
+        };
+        if decoded < 0 {
+            return Err(opus_err(self.lib, decoded));
+        }
+        let valid = (decoded as usize).min(out_mono.len());
+        for s in &mut out_mono[..valid] {
+            *s = if s.is_finite() {
+                s.clamp(-1.5, 1.5)
+            } else {
+                0.0
+            };
+        }
+        Ok(valid)
+    }
+
+    pub fn decode_plc(&mut self, out_mono: &mut [f32]) -> Result<usize, CodecError> {
+        if out_mono.is_empty() || out_mono.len() > c_int::MAX as usize {
+            return Err(CodecError::OpusCode {
+                code: -1,
+                detail: "invalid Opus voice PLC buffer length".into(),
+            });
+        }
+        let decoded = unsafe {
+            (self.lib.decode_float)(
+                self.raw,
+                ptr::null(),
+                0,
+                out_mono.as_mut_ptr(),
+                out_mono.len() as c_int,
+                0,
+            )
+        };
+        if decoded < 0 {
+            return Err(opus_err(self.lib, decoded));
+        }
+        let valid = (decoded as usize).min(out_mono.len());
+        for s in &mut out_mono[..valid] {
+            *s = if s.is_finite() {
+                s.clamp(-1.5, 1.5)
+            } else {
+                0.0
+            };
+        }
+        Ok(valid)
+    }
+}
+
+impl Drop for OpusVoiceDecoder {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { (self.lib.decoder_destroy)(self.raw) };
+            self.raw = ptr::null_mut();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,5 +783,34 @@ mod tests {
             "PLC must smoothly extrapolate finite non-zero waveform (energy={})",
             energy
         );
+    }
+
+    #[test]
+    fn mono_voice_encoder_and_decoder_roundtrip_and_plc() {
+        let mut enc = OpusVoiceEncoder::new().unwrap();
+        let mut dec = OpusVoiceDecoder::new().unwrap();
+        let spc = 960usize;
+        let mut pcm_in = vec![0.0f32; spc];
+        let mut packet = vec![0u8; 512];
+        let mut pcm_out = vec![0.0f32; spc];
+
+        let mut energy = 0.0f32;
+        for blk in 0..6 {
+            for i in 0..spc {
+                let t = (blk * spc + i) as f32 / INTERNAL_SAMPLE_RATE as f32;
+                pcm_in[i] = 0.35 * (TAU * 320.0 * t).sin();
+            }
+            let n = enc.encode_f32(&pcm_in, &mut packet).unwrap();
+            assert!(n > 2 && n < 400);
+            let frames = dec.decode_f32(&packet[..n], &mut pcm_out, false).unwrap();
+            assert_eq!(frames, spc);
+            if blk >= 2 {
+                energy += pcm_out.iter().map(|s| s * s).sum::<f32>();
+            }
+        }
+        assert!(energy > 10.0, "voice roundtrip energy too low: {}", energy);
+        let plc = dec.decode_plc(&mut pcm_out).unwrap();
+        assert_eq!(plc, spc);
+        assert!(pcm_out.iter().all(|s| s.is_finite()));
     }
 }

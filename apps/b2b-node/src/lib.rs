@@ -5,15 +5,16 @@
 //! virtual audio feeding, recording, clock-drift compensation, and optional sync strictly
 //! decoupled from the UI thread.
 
-use b2b_audio_codec::{OpusMusicDecoder, OpusMusicEncoder};
+use b2b_audio_codec::{OpusMusicDecoder, OpusMusicEncoder, OpusVoiceDecoder, OpusVoiceEncoder};
 use b2b_audio_engine::{
-    AdaptiveJitterBuffer, ClockDriftController, JitterPop, StereoMeter, StereoResampler,
+    seq_diff, soft_limit_broadcast_sample, AdaptiveJitterBuffer, ClockDriftController, JitterPop,
+    MusicAutoDucker, StereoMeter, StereoResampler, TalkbackControls, VoiceConditioner,
 };
 use b2b_audio_mixer::{ChannelControls, MasterControls, MasterMixer, MixerMeterSnapshot};
 use b2b_audio_playback::MonitorControls;
 use b2b_audio_protocol::{
-    AudioBufferHealth, AudioQualityProfile, OpusFrameSize, StereoMeterSnapshot,
-    INTERNAL_SAMPLE_RATE,
+    linear_to_dbfs, AudioBufferHealth, AudioQualityProfile, OpusFrameSize, StereoMeterSnapshot,
+    INTERNAL_SAMPLE_RATE, METER_FLOOR_DBFS, VOICE_FRAME_SAMPLES_20MS,
 };
 use b2b_network_engine::{
     IceServerEndpoint, NetworkMetrics, PeerTransport, SessionDescription, TransportEvent,
@@ -31,7 +32,7 @@ use b2b_virtual_audio::{
     evaluate_livestream_status, evaluate_livestream_status_with_probes, LivestreamStatus,
     VirtualAudioStats, VirtualMasterProducer,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,7 +58,7 @@ pub fn default_signaling_url() -> String {
         })
 }
 
-/// Shared lock-free mixer/monitoring controls and optional pre-opened virtual master handle
+/// Shared lock-free mixer/monitoring/talkback controls and optional pre-opened virtual master handle
 /// injected by the Desktop app so UI controls stay bound seamlessly across session transitions
 /// without ever opening a duplicate shared-memory producer.
 pub struct RuntimeSharedControls {
@@ -65,11 +66,183 @@ pub struct RuntimeSharedControls {
     pub dj2_ctrl: Arc<ChannelControls>,
     pub master_ctrl: Arc<MasterControls>,
     pub monitor_ctrl: Arc<MonitorControls>,
+    pub talkback_ctrl: Arc<TalkbackControls>,
     pub virtual_master: Option<VirtualMasterProducer>,
     pub sync_role: SyncRole,
     pub sync_mode: SyncMode,
     pub tempo_following: bool,
     pub log: DiagnosticLog,
+}
+
+/// Audio outputs produced by one deterministic [`B2BPeerRuntime::process_tick_with_mic`] tick.
+///
+/// Separates `master_broadcast` (sent to OBS & Track 3 recording — includes authorized ON AIR
+/// mic voices) from `master_booth` (pure ducked music excluding local & partner voice so the
+/// Booth Monitor mixes `partner_voice` exactly ONCE with zero self-echo and zero voice doubling).
+pub struct TickAudioOutput<'a> {
+    /// Decoded remote DJ stereo music (48 kHz interleaved f32).
+    pub remote_music: &'a [f32],
+    /// Combined Broadcast Master Bus (music + authorized ON AIR mic voices, never private intercom).
+    pub master_broadcast: &'a [f32],
+    /// Booth-safe Master Mix (ducked music only; no local voice, no partner voice).
+    pub master_booth: &'a [f32],
+    /// Decoded remote partner talkback voice expanded to dual-mono stereo (always audible in booth).
+    pub partner_voice: &'a [f32],
+}
+
+struct VoicePacket {
+    seq: u16,
+    on_air: bool,
+    payload: Vec<u8>,
+}
+
+enum VoicePop {
+    Packet { payload: Vec<u8>, on_air: bool },
+    RecoverWithFec { payload: Vec<u8>, on_air: bool },
+    ConcealLoss { on_air: bool },
+    Idle,
+}
+
+/// Talkspurt-aware jitter reorder queue for intermittent PT=112 mono Opus VoIP frames.
+/// Resets cleanly after 3 missing frames (60 ms) when Push-to-Talk is released so long pauses
+/// between announcements never spike jitter depth or trigger stale PLC buzz.
+struct TalkbackJitterQueue {
+    queue: BTreeMap<i64, VoicePacket>,
+    highest_ext_seq: Option<i64>,
+    next_play_seq: Option<u16>,
+    primed: bool,
+    priming_ticks: u32,
+    consecutive_misses: u32,
+    last_on_air: bool,
+}
+
+impl TalkbackJitterQueue {
+    fn new() -> Self {
+        Self {
+            queue: BTreeMap::new(),
+            highest_ext_seq: None,
+            next_play_seq: None,
+            primed: false,
+            priming_ticks: 0,
+            consecutive_misses: 0,
+            last_on_air: false,
+        }
+    }
+
+    fn extend_seq(&mut self, seq: u16) -> i64 {
+        match self.highest_ext_seq {
+            None => {
+                let ext = seq as i64;
+                self.highest_ext_seq = Some(ext);
+                ext
+            }
+            Some(hi) => {
+                let hi_u16 = (hi & 0xFFFF) as u16;
+                let delta = seq_diff(seq, hi_u16) as i64;
+                let ext = hi + delta;
+                if ext > hi {
+                    self.highest_ext_seq = Some(ext);
+                }
+                ext
+            }
+        }
+    }
+
+    fn push(&mut self, seq: u16, on_air: bool, payload: Vec<u8>) {
+        if let Some(next_seq) = self.next_play_seq {
+            if seq_diff(seq, next_seq) < 0 {
+                return;
+            }
+        }
+        let ext = self.extend_seq(seq);
+        self.queue.insert(
+            ext,
+            VoicePacket {
+                seq,
+                on_air,
+                payload,
+            },
+        );
+        // Cap voice buffer latency at 8 frames (~160 ms)
+        while self.queue.len() > 8 {
+            if let Some((&oldest_key, _)) = self.queue.iter().next() {
+                self.queue.remove(&oldest_key);
+                if let Some((_, next_pkt)) = self.queue.iter().next() {
+                    self.next_play_seq = Some(next_pkt.seq);
+                }
+            }
+        }
+    }
+
+    fn pop_next(&mut self) -> VoicePop {
+        if !self.primed {
+            if self.queue.is_empty() {
+                self.priming_ticks = 0;
+                return VoicePop::Idle;
+            }
+            // Pre-buffer 2 frames (40 ms), or prime after 1 tick so ultra-short taps never stall
+            if self.queue.len() < 2 && self.priming_ticks == 0 {
+                self.priming_ticks += 1;
+                return VoicePop::Idle;
+            }
+            self.primed = true;
+            self.priming_ticks = 0;
+            self.consecutive_misses = 0;
+            if let Some((_, first)) = self.queue.iter().next() {
+                self.next_play_seq = Some(first.seq);
+            }
+        }
+
+        let Some(expected) = self.next_play_seq else {
+            return VoicePop::Idle;
+        };
+
+        let exact_key = self
+            .queue
+            .iter()
+            .find(|(_, p)| p.seq == expected)
+            .map(|(&k, _)| k);
+        if let Some(k) = exact_key {
+            let pkt = self.queue.remove(&k).unwrap();
+            self.next_play_seq = Some(expected.wrapping_add(1));
+            self.consecutive_misses = 0;
+            self.last_on_air = pkt.on_air;
+            return VoicePop::Packet {
+                payload: pkt.payload,
+                on_air: pkt.on_air,
+            };
+        }
+
+        let next_expected = expected.wrapping_add(1);
+        let fec = self
+            .queue
+            .values()
+            .find(|p| p.seq == next_expected)
+            .map(|p| (p.payload.clone(), p.on_air));
+        self.next_play_seq = Some(next_expected);
+        self.consecutive_misses += 1;
+
+        if let Some((payload, on_air)) = fec {
+            self.last_on_air = on_air;
+            return VoicePop::RecoverWithFec { payload, on_air };
+        }
+
+        if self.consecutive_misses >= 3 {
+            // End of talkspurt (e.g. partner released PTT): reset cleanly to idle silence
+            self.queue.clear();
+            self.highest_ext_seq = None;
+            self.next_play_seq = None;
+            self.primed = false;
+            self.priming_ticks = 0;
+            self.consecutive_misses = 0;
+            self.last_on_air = false;
+            return VoicePop::Idle;
+        }
+
+        VoicePop::ConcealLoss {
+            on_air: self.last_on_air,
+        }
+    }
 }
 
 fn unix_now_ms() -> u64 {
@@ -235,6 +408,7 @@ pub struct B2BPeerRuntime {
     pub jitter_buffer: AdaptiveJitterBuffer,
     pub mixer: MasterMixer,
     pub monitor_controls: Arc<MonitorControls>,
+    pub talkback_controls: Arc<TalkbackControls>,
     pub local_meter: StereoMeter,
     pub remote_meter: StereoMeter,
     pub virtual_master: Option<VirtualMasterProducer>,
@@ -247,6 +421,23 @@ pub struct B2BPeerRuntime {
     decode_pcm_scratch: Vec<f32>,
     remote_pcm_scratch: Vec<f32>,
     master_pcm_scratch: Vec<f32>,
+    master_booth_pcm_scratch: Vec<f32>,
+    voice_encoder: OpusVoiceEncoder,
+    voice_decoder: OpusVoiceDecoder,
+    voice_conditioner: VoiceConditioner,
+    music_ducker: MusicAutoDucker,
+    voice_jitter_queue: TalkbackJitterQueue,
+    voice_tx_fifo: VecDeque<f32>,
+    voice_tx_encode_scratch: Vec<f32>,
+    voice_tx_opus_scratch: Vec<u8>,
+    voice_rx_decode_scratch: Vec<f32>,
+    voice_rx_fifo: VecDeque<f32>,
+    voice_rx_cur_on_air: bool,
+    local_voice_mono_scratch: Vec<f32>,
+    partner_voice_mono_scratch: Vec<f32>,
+    partner_voice_stereo_scratch: Vec<f32>,
+    local_on_air_gain: f32,
+    partner_on_air_gain: f32,
     drift_ctrl: ClockDriftController,
     drift_resampler: StereoResampler,
     drift_resample_scratch: Vec<f32>,
@@ -275,6 +466,7 @@ impl B2BPeerRuntime {
             dj2_ctrl: ChannelControls::new("dj2", 0.0),
             master_ctrl: MasterControls::new(),
             monitor_ctrl: MonitorControls::new(),
+            talkback_ctrl: TalkbackControls::new(),
             virtual_master,
             sync_role: SyncRole::Master,
             sync_mode: SyncMode::BpmOnly,
@@ -318,6 +510,7 @@ impl B2BPeerRuntime {
             dj2_ctrl: ChannelControls::new("dj2", 0.0),
             master_ctrl: MasterControls::new(),
             monitor_ctrl: MonitorControls::new(),
+            talkback_ctrl: TalkbackControls::new(),
             virtual_master: None,
             sync_role: SyncRole::Follower,
             sync_mode: SyncMode::BpmOnly,
@@ -357,11 +550,14 @@ impl B2BPeerRuntime {
         let encoder = OpusMusicEncoder::new(profile).map_err(|e| e.to_string())?;
         let decoder =
             OpusMusicDecoder::new(profile.config().frame_size).map_err(|e| e.to_string())?;
+        let voice_encoder = OpusVoiceEncoder::new().map_err(|e| e.to_string())?;
+        let voice_decoder = OpusVoiceDecoder::new().map_err(|e| e.to_string())?;
         let jitter_buffer = AdaptiveJitterBuffer::new(profile.config());
         let mixer = MasterMixer::with_controls(
             vec![shared.dj1_ctrl, shared.dj2_ctrl],
             shared.master_ctrl,
         );
+        let spc = profile.config().frame_size.samples_per_channel();
         let frame_interleaved = profile.config().frame_size.interleaved_len();
         let mut sync_engine = SyncEngine::new(shared.sync_role);
         sync_engine.set_is_host(session.is_host);
@@ -376,6 +572,7 @@ impl B2BPeerRuntime {
             jitter_buffer,
             mixer,
             monitor_controls: shared.monitor_ctrl,
+            talkback_controls: shared.talkback_ctrl,
             local_meter: StereoMeter::new(),
             remote_meter: StereoMeter::new(),
             virtual_master: shared.virtual_master,
@@ -388,6 +585,23 @@ impl B2BPeerRuntime {
             decode_pcm_scratch: vec![0.0f32; frame_interleaved],
             remote_pcm_scratch: vec![0.0f32; frame_interleaved],
             master_pcm_scratch: vec![0.0f32; frame_interleaved],
+            master_booth_pcm_scratch: vec![0.0f32; frame_interleaved],
+            voice_encoder,
+            voice_decoder,
+            voice_conditioner: VoiceConditioner::new(),
+            music_ducker: MusicAutoDucker::new(),
+            voice_jitter_queue: TalkbackJitterQueue::new(),
+            voice_tx_fifo: VecDeque::with_capacity(VOICE_FRAME_SAMPLES_20MS * 3),
+            voice_tx_encode_scratch: vec![0.0f32; VOICE_FRAME_SAMPLES_20MS],
+            voice_tx_opus_scratch: vec![0u8; 1024],
+            voice_rx_decode_scratch: vec![0.0f32; VOICE_FRAME_SAMPLES_20MS],
+            voice_rx_fifo: VecDeque::with_capacity(VOICE_FRAME_SAMPLES_20MS * 4),
+            voice_rx_cur_on_air: false,
+            local_voice_mono_scratch: vec![0.0f32; spc],
+            partner_voice_mono_scratch: vec![0.0f32; spc],
+            partner_voice_stereo_scratch: vec![0.0f32; frame_interleaved],
+            local_on_air_gain: 0.0,
+            partner_on_air_gain: 0.0,
             drift_ctrl: ClockDriftController::new(),
             drift_resampler: StereoResampler::new(INTERNAL_SAMPLE_RATE, INTERNAL_SAMPLE_RATE),
             drift_resample_scratch: vec![0.0f32; (frame_interleaved + 256) * 2],
@@ -414,10 +628,16 @@ impl B2BPeerRuntime {
         self.jitter_buffer.update_profile(cfg);
         self.transport.set_quality_profile(profile);
 
+        let spc = cfg.frame_size.samples_per_channel();
         let frame_interleaved = cfg.frame_size.interleaved_len();
         self.decode_pcm_scratch.resize(frame_interleaved, 0.0);
         self.remote_pcm_scratch.resize(frame_interleaved, 0.0);
         self.master_pcm_scratch.resize(frame_interleaved, 0.0);
+        self.master_booth_pcm_scratch.resize(frame_interleaved, 0.0);
+        self.local_voice_mono_scratch.resize(spc, 0.0);
+        self.partner_voice_mono_scratch.resize(spc, 0.0);
+        self.partner_voice_stereo_scratch
+            .resize(frame_interleaved, 0.0);
         let needed_resample = (frame_interleaved + 256) * 2;
         if self.drift_resample_scratch.len() < needed_resample {
             self.drift_resample_scratch.resize(needed_resample, 0.0);
@@ -619,17 +839,30 @@ impl B2BPeerRuntime {
         }
     }
 
-    /// Execute one deterministic real-time audio/network/mix/record/sync tick.
+    /// Execute one deterministic real-time audio/network/mix/record/sync tick without a booth mic.
     ///
-    /// - Encodes `local_dj_stereo` (48 kHz interleaved f32) with real `libopus` and sends over
-    ///   encrypted SRTP to remote peer.
-    /// - Polls incoming SRTP Opus packets + DTLS encrypted Sync messages.
-    /// - Decodes remote DJ audio via Adaptive Jitter Buffer + Opus FEC/PLC + PI clock-drift ASRC.
-    /// - Feeds `AudioBpmDetector` fallback when Sync Master has no direct DJ app API.
-    /// - On Master Host: mixes local DJ 1 directly + remote DJ 2 (zero boomerang!) into
-    ///   32-bit float Master Bus, feeds `B2B Master` shared-memory ring, and records all 3 tracks!
-    /// - Returns `(remote_monitor_stereo, master_output_stereo)`.
+    /// Returns `(remote_monitor_stereo, master_broadcast_stereo)`.
     pub fn process_tick(&mut self, local_dj_stereo: &[f32]) -> Result<(&[f32], &[f32]), String> {
+        let out = self.process_tick_with_mic(local_dj_stereo, None)?;
+        Ok((out.remote_music, out.master_broadcast))
+    }
+
+    /// Execute one deterministic real-time audio/network/mix/talkback/record/sync tick.
+    ///
+    /// - Keeps DJ stereo music (`PT=111`) 100% untouched by voice filtering or noise gates.
+    /// - Processes optional `local_mic_stereo` through `VoiceConditioner` (smart XLR mono fold,
+    ///   80 Hz HPF, 3-preset RMS gate, -1 dBFS ceiling), encodes mono 48 kHz Opus VoIP (`PT=112`),
+    ///   and transmits with RTP Marker = `on_air`.
+    /// - Decodes incoming partner talkback (`PT=112`) via `TalkbackJitterQueue` + `OpusVoiceDecoder`.
+    /// - Routes `master_broadcast` (ducked music + authorized ON AIR voices, NEVER private intercom)
+    ///   to `B2B Master` and Track 3 recording; keeps Tracks 1 & 2 pure DJ music stems.
+    /// - Routes `master_booth` (ducked music excluding local & partner voice) + `partner_voice`
+    ///   separately so the Booth Monitor has zero self-echo and never doubles partner voice.
+    pub fn process_tick_with_mic(
+        &mut self,
+        local_dj_stereo: &[f32],
+        local_mic_stereo: Option<&[f32]>,
+    ) -> Result<TickAudioOutput<'_>, String> {
         let spc = self.encoder.frame_size().samples_per_channel();
         let expected_len = spc * 2;
         if local_dj_stereo.len() != expected_len {
@@ -664,7 +897,28 @@ impl B2BPeerRuntime {
             }
         }
 
-        // 1. Encode & send local DJ audio over encrypted SRTP if connected
+        // 0. Condition optional local Booth Mic (completely isolated from stereo DJ music!)
+        let (local_speaking, local_mic_level_db) = match local_mic_stereo {
+            Some(mic)
+                if mic.len() >= expected_len && !self.talkback_controls.is_same_device_blocked() =>
+            {
+                self.voice_conditioner.process_stereo_to_mono(
+                    &mic[..expected_len],
+                    &mut self.local_voice_mono_scratch[..spc],
+                    &self.talkback_controls,
+                )
+            }
+            _ => {
+                self.voice_conditioner.reset();
+                self.local_voice_mono_scratch[..spc].fill(0.0);
+                (false, METER_FLOOR_DBFS)
+            }
+        };
+        self.talkback_controls
+            .set_local_telemetry(local_speaking, local_mic_level_db);
+        let local_on_air_flag = self.talkback_controls.is_on_air();
+
+        // 1. Encode & send local DJ stereo music (PT=111) + active Booth Mic (PT=112) over SRTP
         if self.transport.state() == TransportState::Connected {
             let nbytes = self
                 .encoder
@@ -673,9 +927,33 @@ impl B2BPeerRuntime {
             let _ = self
                 .transport
                 .send_opus_frame(&self.opus_tx_scratch[..nbytes], spc as u32);
+
+            if local_speaking {
+                self.voice_tx_fifo
+                    .extend(&self.local_voice_mono_scratch[..spc]);
+                while self.voice_tx_fifo.len() >= VOICE_FRAME_SAMPLES_20MS {
+                    for s in &mut self.voice_tx_encode_scratch {
+                        *s = self.voice_tx_fifo.pop_front().unwrap_or(0.0);
+                    }
+                    if let Ok(vbytes) = self.voice_encoder.encode_f32(
+                        &self.voice_tx_encode_scratch,
+                        &mut self.voice_tx_opus_scratch,
+                    ) {
+                        let _ = self.transport.send_talkback_frame(
+                            &self.voice_tx_opus_scratch[..vbytes],
+                            VOICE_FRAME_SAMPLES_20MS as u32,
+                            local_on_air_flag,
+                        );
+                    }
+                }
+            } else {
+                self.voice_tx_fifo.clear();
+            }
+        } else {
+            self.voice_tx_fifo.clear();
         }
 
-        // 2. Poll network socket & handle incoming encrypted media/control/bitrate events
+        // 2. Poll network socket & handle incoming encrypted media/talkback/control/bitrate events
         self.transport.poll().map_err(|e| e.to_string())?;
         while let Some(ev) = self.transport.next_event() {
             match ev {
@@ -688,6 +966,14 @@ impl B2BPeerRuntime {
                 } => {
                     self.jitter_buffer
                         .push(seq, rtp_timestamp, payload, arrival_us);
+                }
+                TransportEvent::TalkbackMedia {
+                    seq,
+                    on_air,
+                    payload,
+                    ..
+                } => {
+                    self.voice_jitter_queue.push(seq, on_air, payload);
                 }
                 TransportEvent::ControlMessage(bytes) => {
                     if let Ok(sync_msg) = SyncMessage::from_json_bytes(&bytes) {
@@ -786,18 +1072,136 @@ impl B2BPeerRuntime {
         }
         self.remote_meter.process_stereo(&self.remote_pcm_scratch);
 
-        // 4. Master Mixer (local DJ 1 + remote DJ 2 -> 32-bit float Master Bus)
-        self.mixer.process_block(
+        // 3b. Pop & decode remote partner talkback voice (PT=112 -> dual-mono booth voice)
+        while self.voice_rx_fifo.len() < spc {
+            match self.voice_jitter_queue.pop_next() {
+                VoicePop::Packet { payload, on_air } => {
+                    self.voice_rx_cur_on_air = on_air;
+                    match self
+                        .voice_decoder
+                        .decode_f32(&payload, &mut self.voice_rx_decode_scratch, false)
+                    {
+                        Ok(n) => {
+                            let valid = n.min(self.voice_rx_decode_scratch.len());
+                            self.voice_rx_fifo
+                                .extend(&self.voice_rx_decode_scratch[..valid]);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                VoicePop::RecoverWithFec { payload, on_air } => {
+                    self.voice_rx_cur_on_air = on_air;
+                    match self
+                        .voice_decoder
+                        .decode_f32(&payload, &mut self.voice_rx_decode_scratch, true)
+                    {
+                        Ok(n) => {
+                            let valid = n.min(self.voice_rx_decode_scratch.len());
+                            self.voice_rx_fifo
+                                .extend(&self.voice_rx_decode_scratch[..valid]);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                VoicePop::ConcealLoss { on_air } => {
+                    self.voice_rx_cur_on_air = on_air;
+                    match self
+                        .voice_decoder
+                        .decode_plc(&mut self.voice_rx_decode_scratch)
+                    {
+                        Ok(n) => {
+                            let valid = n.min(self.voice_rx_decode_scratch.len());
+                            self.voice_rx_fifo
+                                .extend(&self.voice_rx_decode_scratch[..valid]);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                VoicePop::Idle => {
+                    if self.voice_rx_fifo.is_empty() {
+                        self.voice_rx_cur_on_air = false;
+                    }
+                    break;
+                }
+            }
+        }
+        let mut partner_sq = 0.0f32;
+        for f in 0..spc {
+            let raw = self.voice_rx_fifo.pop_front().unwrap_or(0.0);
+            let s = if raw.is_finite() {
+                raw.clamp(-1.5, 1.5)
+            } else {
+                0.0
+            };
+            self.partner_voice_mono_scratch[f] = s;
+            self.partner_voice_stereo_scratch[f * 2] = s;
+            self.partner_voice_stereo_scratch[f * 2 + 1] = s;
+            partner_sq += s * s;
+        }
+        let partner_rms = (partner_sq / (spc.max(1) as f32)).sqrt();
+        let partner_speaking = partner_rms > 1e-5;
+        let partner_on_air = partner_speaking && self.voice_rx_cur_on_air;
+        self.talkback_controls.set_partner_telemetry(
+            partner_speaking,
+            partner_on_air,
+            linear_to_dbfs(partner_rms),
+        );
+
+        // 4. Master Mixer (local DJ 1 + remote DJ 2 -> pure 32-bit float music bus;
+        // defer master_meter update until after On-Air ducking & voice injection so Master VU
+        // and OBS livestream status reflect On-Air speech accurately in a single pass!)
+        self.mixer.process_block_pre_broadcast(
             &[local_dj_stereo, &self.remote_pcm_scratch],
+            None,
             &mut self.master_pcm_scratch,
         );
+
+        // 4b. Broadcast Auto-Ducking (-6 dB) + click-free authorized ON AIR voice injection
+        // Private Booth Intercom (`on_air=false`) is NEVER mixed into `master_pcm_scratch`!
+        let local_to_broadcast = local_on_air_flag && local_speaking;
+        let partner_to_broadcast =
+            partner_on_air && self.talkback_controls.is_allow_partner_on_air();
+        let duck_active = (local_to_broadcast || partner_to_broadcast)
+            && self.talkback_controls.is_ducking_enabled();
+        let gr_db = self
+            .music_ducker
+            .process_stereo_in_place(&mut self.master_pcm_scratch, duck_active);
+        self.talkback_controls.set_ducking_gain_reduction_db(gr_db);
+
+        // Snapshot ducked music BEFORE voice injection for `master_booth` (zero self-echo & zero double-voice!)
+        self.master_booth_pcm_scratch
+            .copy_from_slice(&self.master_pcm_scratch);
+
+        // Smooth 5 ms on-air injection ramp + soft-knee safety limiter prevents clicks & hard-clipping
+        let target_local_air = if local_to_broadcast { 1.0f32 } else { 0.0f32 };
+        let target_partner_air = if partner_to_broadcast { 1.0f32 } else { 0.0f32 };
+        if target_local_air > 0.0
+            || self.local_on_air_gain > 1e-5
+            || target_partner_air > 0.0
+            || self.partner_on_air_gain > 1e-5
+        {
+            let smooth = 1.0 - (-1.0 / (0.005 * INTERNAL_SAMPLE_RATE as f32)).exp();
+            for f in 0..spc {
+                self.local_on_air_gain += smooth * (target_local_air - self.local_on_air_gain);
+                self.partner_on_air_gain +=
+                    smooth * (target_partner_air - self.partner_on_air_gain);
+                let v = self.local_voice_mono_scratch[f] * self.local_on_air_gain
+                    + self.partner_voice_mono_scratch[f] * self.partner_on_air_gain;
+                let i = f * 2;
+                self.master_pcm_scratch[i] =
+                    soft_limit_broadcast_sample(self.master_pcm_scratch[i] + v);
+                self.master_pcm_scratch[i + 1] =
+                    soft_limit_broadcast_sample(self.master_pcm_scratch[i + 1] + v);
+            }
+        }
+        self.mixer.finalize_master_meter(&self.master_pcm_scratch);
 
         // 5. Feed `B2B Master` virtual audio device (wait-free shared-memory ring)
         if let Some(ref mut vdev) = self.virtual_master {
             let _ = vdev.write_frames(&self.master_pcm_scratch);
         }
 
-        // 6. Feed 3-track Multitrack Recorder if user explicitly enabled recording
+        // 6. Feed 3-track Multitrack Recorder (Tracks 1 & 2 = pure music stems; Track 3 = Broadcast Master)
         if let Some(ref mut rec) = self.recorder {
             if rec.has_error() {
                 if !self.recorder_error_logged {
@@ -816,7 +1220,12 @@ impl B2BPeerRuntime {
             }
         }
 
-        Ok((&self.remote_pcm_scratch, &self.master_pcm_scratch))
+        Ok(TickAudioOutput {
+            remote_music: &self.remote_pcm_scratch,
+            master_broadcast: &self.master_pcm_scratch,
+            master_booth: &self.master_booth_pcm_scratch,
+            partner_voice: &self.partner_voice_stereo_scratch,
+        })
     }
 
     /// Transmit a DTLS-encrypted sync clock ping, idempotent handoff retransmit, and (if Master) timeline update.

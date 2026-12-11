@@ -281,7 +281,7 @@ impl MasterMixer {
     ///
     /// Strictly zero heap allocations and zero locks.
     pub fn process_block(&mut self, channel_inputs: &[&[f32]], master_out: &mut [f32]) {
-        self.process_block_with_overlay(channel_inputs, None, master_out);
+        self.process_block_internal(channel_inputs, None, master_out, true);
     }
 
     /// Mix `channel_inputs` into `master_out` with an optional post-fader stereo overlay (such as
@@ -293,6 +293,34 @@ impl MasterMixer {
         channel_inputs: &[&[f32]],
         master_overlay: Option<&[f32]>,
         master_out: &mut [f32],
+    ) {
+        self.process_block_internal(channel_inputs, master_overlay, master_out, true);
+    }
+
+    /// Same as [`Self::process_block_with_overlay`], but defers `master_meter` update so callers
+    /// that apply broadcast auto-ducking and On-Air voice injection can call
+    /// [`Self::finalize_master_meter`] once on the final broadcast buffer.
+    pub fn process_block_pre_broadcast(
+        &mut self,
+        channel_inputs: &[&[f32]],
+        master_overlay: Option<&[f32]>,
+        master_out: &mut [f32],
+    ) {
+        self.process_block_internal(channel_inputs, master_overlay, master_out, false);
+    }
+
+    /// Finalize master stereo VU / peak / clip metering on the finished broadcast output buffer
+    /// (called strictly once per audio tick after [`Self::process_block_pre_broadcast`]).
+    pub fn finalize_master_meter(&mut self, master_out: &[f32]) {
+        self.master_meter.process_stereo(master_out);
+    }
+
+    fn process_block_internal(
+        &mut self,
+        channel_inputs: &[&[f32]],
+        master_overlay: Option<&[f32]>,
+        master_out: &mut [f32],
+        meter_master: bool,
     ) {
         let frames = master_out.len() / 2;
         if frames == 0 {
@@ -411,7 +439,9 @@ impl MasterMixer {
         }
 
         // Post-fader / post-limiter / post-overlay master stereo metering & clip detection (strictly once/tick)
-        self.master_meter.process_stereo(&master_out[..frames * 2]);
+        if meter_master {
+            self.master_meter.process_stereo(&master_out[..frames * 2]);
+        }
     }
 }
 
