@@ -57,16 +57,20 @@ Whenever `product-strategist` delivers a report, brief, or trend analysis:
   > 3. **Always separate:** (a) What is built & verified today, (b) What is in progress, and (c) What still needs real physical laptops/DJ controllers or store/OS signing certificates.
   > 4. Keep explanations scannable, upbeat, clear, and concise.
 
-## 2. When to Invoke Which Agent
+## 2. When to Invoke Which Agent (Quota-Smart Mode)
 
-| User Request Pattern | Agents to Invoke |
+To protect the user's usage quota, **do not spawn subagents speculatively** or fan out multiple subagents in parallel unless explicitly requested:
+
+| User Request Pattern | Action |
 |---|---|
-| "What's going on?", "Explain what we built", "Give me a simple update" | `dev-explainer` |
-| "Review the code / PR", "Find bugs or flaws", before any major merge | `code-reviewer` |
-| "What should we build next?", "Give me creative ideas / DJ trends" | `product-strategist` |
-| Full milestone check-in / kickoff | Invoke all three in parallel (`code-reviewer`, `product-strategist`, `dev-explainer`), then synthesize clearly for the user |
+| "What's going on?", "Explain what we built", "Give me a simple update", release wrap-ups | **Primary Agent directly** (use the `dev-explainer` DJ-booth style above; only spawn `dev-explainer` as a subagent if the user explicitly asks) |
+| "Review the code / PR", or right before merging a substantial feature/fix PR | Invoke **`code-reviewer`** once (skip for tiny docs, copy, or config-only edits) |
+| "What should we build next?", "Give me creative ideas / DJ trends" | Invoke **`product-strategist`** only when requested, then archive its report to Google Drive |
+| Full multi-agent kickoff (only if explicitly requested by the user) | Invoke only the requested specialists, then synthesize clearly |
+
+- Always default subagent `Model` to `"inherit"` unless the user explicitly asks for a different tier (e.g., `"flash"`).
 
 ## 3. Verification & Handoff
 
 - After `code-reviewer` reports findings, the Lead Engineer fixes `CRITICAL` and `HIGH` items, re-runs `./scripts/verify_all.sh`, and updates `DEVELOPMENT_STATUS.md`.
-- Keep the team's persistent memory up to date in `DEVELOPMENT_STATUS.md` and `CHANGELOG.md` so future conversations immediately pick up context.
+- Keep the team's persistent memory up to date in `DEVELOPMENT_STATUS.md` and `CHANGELOG.md` so fresh per-milestone conversations immediately pick up context with minimal token overhead.
